@@ -59,7 +59,7 @@ fn assert_full_gradient(mol: &Molecule, method: Method, options: &NddoOptions, t
     let analytic = run_gradient(mol, method, options).unwrap();
     let step = 2.0e-4;
     let mut max_error = 0.0_f64;
-    for atom in 0..mol.atoms.len() {
+    for (atom, analytic_atom) in analytic.gradient.iter().enumerate() {
         for axis in 0..3 {
             let mut plus = mol.clone();
             let mut minus = mol.clone();
@@ -67,7 +67,7 @@ fn assert_full_gradient(mol: &Molecule, method: Method, options: &NddoOptions, t
             displace(&mut minus, atom, axis, -step);
             let finite_difference =
                 (energy(&plus, method, options) - energy(&minus, method, options)) / (2.0 * step);
-            let error = (component(analytic.gradient[atom], axis) - finite_difference).abs();
+            let error = (component(*analytic_atom, axis) - finite_difference).abs();
             max_error = max_error.max(error);
         }
     }
@@ -100,6 +100,8 @@ fn cndo_options(options: &NddoOptions) -> CndoIndoOptions {
         e_tol_ev: options.e_tol,
         p_tol: options.p_tol,
         damping: options.damping,
+        level_shift_ev: options.level_shift_ev,
+        open_shell_search: options.open_shell_search,
         // Mirror the accelerator settings too: the finite-difference check is
         // only meaningful if the displaced runs follow the same SCF path the
         // analytic derivative was taken along.
@@ -145,6 +147,8 @@ fn assert_mindo_hessian(mol: &Molecule, options: &NddoOptions, tolerance: f64) {
         e_tol_ev: options.e_tol,
         p_tol: options.p_tol,
         damping: options.damping,
+        level_shift_ev: options.level_shift_ev,
+        open_shell_search: options.open_shell_search,
         // Mirror the accelerator settings too: the finite-difference check is
         // only meaningful if the displaced runs follow the same SCF path the
         // analytic derivative was taken along.
@@ -368,7 +372,7 @@ fn zindo_s_uhf_derivatives_cover_nh2_and_ho2_radicals() {
 }
 
 #[test]
-fn oh_radical_is_retained_and_degenerate_hessian_is_explicit() {
+fn oh_radical_is_retained_and_its_uhf_hessian_is_computed() {
     let oh = molecule(&[(8, [0.11, -0.07, 0.03]), (1, [1.91, 0.24, -0.16])], 2);
     let uhf = options(2, Reference::Uhf);
     assert_full_gradient(&oh, Method::ZindoS, &uhf, 4.0e-4);
@@ -381,14 +385,20 @@ fn oh_radical_is_retained_and_degenerate_hessian_is_explicit() {
         damping: uhf.damping,
         ..ZindoOptions::default()
     };
-    let error = xndo_rs::zindo::analytic_ground_hessian(
+    // Until v1.0.0 every open-shell diatomic UHF Hessian was refused here as
+    // "not unique". It is the Hessian of the UHF solution reached; it is
+    // symmetric and finite, and v1_regressions::r6 checks it against finite
+    // differences of the gradient for every method.
+    let (_, _, hessian) = xndo_rs::zindo::analytic_ground_hessian(
         &oh,
         ZindoParameters::cached().unwrap(),
         &zindo_options,
     )
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("not unique"),
-        "unexpected OH response result: {error}"
-    );
+    .unwrap();
+    for i in 0..6 {
+        for j in 0..6 {
+            assert!(hessian[(i, j)].is_finite());
+            assert!((hessian[(i, j)] - hessian[(j, i)]).abs() < 1.0e-6);
+        }
+    }
 }

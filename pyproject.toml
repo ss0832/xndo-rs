@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "xndo-rs-python"
-version = "0.3.0"
+version = "1.0.0"
 description = "Rust/Python legacy semiempirical quantum chemistry: CNDO/2, INDO, MNDO, MNDO/d, MINDO/3, ZINDO/S and legacy NDO families"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -62,12 +62,17 @@ test = ["pytest>=7", "ase>=3.22"]
 features = ["python"]
 python-source = "python"
 module-name = "xndo_rs._native"
+# Source-distribution extras only. A plain entry here is also copied into the
+# *wheel*, at its root, which installs files such as `docs/` and `third_party/`
+# directly into site-packages where they collide with other distributions. The
+# attribution documents reach the wheel through `license-files` above, inside
+# `.dist-info/licenses/`.
 include = [
-  "CHANGELOG.md",
-  "THIRD_PARTY_NOTICES.md",
-  "VALIDATION_STATUS.md",
-  "docs/*.md",
-  "third_party/mopac/LICENSE",
-  "third_party/mopac7/NOTICE",
-  "third_party/molds/NOTICE",
+  { path = "CHANGELOG.md", format = "sdist" },
+  { path = "THIRD_PARTY_NOTICES.md", format = "sdist" },
+  { path = "VALIDATION_STATUS.md", format = "sdist" },
+  { path = "docs/*.md", format = "sdist" },
+  { path = "third_party/mopac/LICENSE", format = "sdist" },
+  { path = "third_party/mopac7/NOTICE", format = "sdist" },
+  { path = "third_party/molds/NOTICE", format = "sdist" },
 ]

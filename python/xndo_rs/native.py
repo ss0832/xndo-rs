@@ -7,6 +7,12 @@ ZINDO/S (``INDO/S``) exposes spin-adapted RHF-CIS and spin-orbital UCIS,
 including transition/permanent dipoles, oscillator strengths, state charges,
 and hole/electron descriptors. Call :func:`api_methods` for the exact accepted
 method strings of every public API.
+
+Every calculating function takes ``open_shell_search``: ``"standard"`` (the
+default) runs an open-shell SCF from two starts, as 0.3.0 did, and can stop on
+a higher of several SCF solutions; ``"extended"`` adds a third start and a
+second accelerator and keeps the lowest of six runs, at about three times the
+cost for open shells. Closed shells are unaffected.
 """
 from __future__ import annotations
 from typing import Optional, Sequence
@@ -14,15 +20,52 @@ import numpy as np
 from . import _native
 
 
+def _whole(value, name: str, minimum: int = 0) -> int:
+    """``value`` as an int, or ValueError if it is not a whole number.
+
+    ``int()`` would truncate 2.9 to 2 and so compute a different system from
+    the one asked for; a non-integral, non-finite or out-of-range value is an
+    input error, reported as one.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+    if not np.isfinite(number) or not number.is_integer():
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    whole = int(number)
+    if whole < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {whole}")
+    return whole
+
+
+def _optional_whole(value, name: str):
+    return None if value is None else _whole(value, name)
+
+
 def _as_lists(numbers, positions):
-    numbers = [int(z) for z in np.asarray(numbers).reshape(-1)]
-    positions = np.asarray(positions, dtype=float).reshape(len(numbers), 3).tolist()
-    return numbers, positions
+    # Shapes are checked, not reshaped: a transposed (3, N) array has 3N
+    # values too, and reshaping it silently computed another geometry.
+    numbers = np.asarray(numbers, dtype=object)
+    if numbers.ndim != 1:
+        raise ValueError(f"numbers must be a 1-D sequence, got shape {numbers.shape}")
+    numbers = [_whole(z, "atomic number", 1) for z in numbers]
+    for z in numbers:
+        if z > 118:
+            raise ValueError(f"atomic number must be at most 118, got {z}")
+    positions = np.asarray(positions, dtype=float)
+    if positions.shape != (len(numbers), 3):
+        raise ValueError(
+            f"positions must have shape ({len(numbers)}, 3) for {len(numbers)} atoms, "
+            f"got {positions.shape}"
+        )
+    return numbers, positions.tolist()
 
 
 def single_point(numbers: Sequence[int], positions, charge: float = 0.0,
                  multiplicity: int = 1, reference: str = "auto",
-                 method: str = "mndo") -> dict:
+                 method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Fixed-geometry calculation.
 
     ``method`` strings:
@@ -36,13 +79,15 @@ def single_point(numbers: Sequence[int], positions, charge: float = 0.0,
     ``reference`` accepts ``auto``, ``rhf`` or ``uhf`` for every native method.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.single_point(n, p, float(charge), int(multiplicity),
-                                str(reference), str(method))
+    return _native.single_point(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                                str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def orbital_energies(numbers: Sequence[int], positions, charge: float = 0.0,
                      multiplicity: int = 1, reference: str = "auto",
-                     method: str = "mndo") -> dict:
+                     method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Orbital energies, occupations and the frontier pair, in eV.
 
     ``mo_energies_ev`` and ``occupations`` are the restricted spectrum, or the
@@ -60,13 +105,15 @@ def orbital_energies(numbers: Sequence[int], positions, charge: float = 0.0,
     on its own. A frontier orbital that does not exist is ``None``.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.orbital_energies(n, p, float(charge), int(multiplicity),
-                                    str(reference), str(method))
+    return _native.orbital_energies(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                                    str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def molden(numbers: Sequence[int], positions, charge: float = 0.0,
            multiplicity: int = 1, reference: str = "auto",
-           method: str = "mndo", coefficients: str = "lowdin") -> str:
+           method: str = "mndo", coefficients: str = "lowdin",
+        open_shell_search: str = "standard") -> str:
     """A Molden wavefunction file, as a string.
 
     The MO coefficients are back-transformed with ``S^(-1/2)`` so that they are
@@ -81,8 +128,9 @@ def molden(numbers: Sequence[int], positions, charge: float = 0.0,
     (1970)), and d shells are written in Molden's ``[5D]`` order.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.molden(n, p, float(charge), int(multiplicity), str(reference),
-                          str(method), str(coefficients))
+    return _native.molden(n, p, float(charge), _whole(multiplicity, "multiplicity", 1), str(reference),
+                          str(method), str(coefficients),
+        open_shell_search=str(open_shell_search))
 
 
 def third_party_licenses() -> list[dict]:
@@ -97,90 +145,112 @@ def third_party_licenses() -> list[dict]:
 
 def gradient(numbers: Sequence[int], positions, charge: float = 0.0,
              multiplicity: int = 1, reference: str = "auto",
-             method: str = "mndo") -> dict:
+             method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Analytic Cartesian gradient for any native method."""
     n, p = _as_lists(numbers, positions)
-    return _native.gradient(n, p, float(charge), int(multiplicity),
-                            str(reference), str(method))
+    return _native.gradient(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                            str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def forces(numbers: Sequence[int], positions, charge: float = 0.0,
            multiplicity: int = 1, reference: str = "auto",
-           method: str = "mndo") -> dict:
+           method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Analytic forces (= -gradient) for any native method."""
     n, p = _as_lists(numbers, positions)
-    return _native.forces(n, p, float(charge), int(multiplicity),
-                          str(reference), str(method))
+    return _native.forces(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                          str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def excited_state_gradients(numbers: Sequence[int], positions, charge: float = 0.0,
                             n_states: int = 10, active_occupied: Optional[int] = None,
                             active_virtual: Optional[int] = None,
                             state_type: str = "singlet", multiplicity: int = 1,
-                            reference: str = "auto") -> dict:
+                            reference: str = "auto",
+        open_shell_search: str = "standard") -> dict:
     """Analytic RHF-CIS or UHF-UCIS excitation and absolute-state gradients."""
     n, p = _as_lists(numbers, positions)
     return _native.excited_state_gradients(
-        n, p, float(charge), int(n_states), active_occupied, active_virtual,
-        str(state_type), int(multiplicity), str(reference)
-    )
+        n, p, float(charge), _whole(n_states, "n_states", 1),
+        _optional_whole(active_occupied, "active_occupied"),
+        _optional_whole(active_virtual, "active_virtual"),
+        str(state_type), _whole(multiplicity, "multiplicity", 1), str(reference)
+    ,
+        open_shell_search=str(open_shell_search))
 
 
 def excited_state_hessians(numbers: Sequence[int], positions, charge: float = 0.0,
                            n_states: int = 10, active_occupied: Optional[int] = None,
                            active_virtual: Optional[int] = None,
                            state_type: str = "singlet", multiplicity: int = 1,
-                           reference: str = "auto") -> dict:
+                           reference: str = "auto",
+        open_shell_search: str = "standard") -> dict:
     """Analytic RHF-CIS or UHF-UCIS excitation and absolute-state Hessians."""
     n, p = _as_lists(numbers, positions)
     return _native.excited_state_hessians(
-        n, p, float(charge), int(n_states), active_occupied, active_virtual,
-        str(state_type), int(multiplicity), str(reference)
-    )
+        n, p, float(charge), _whole(n_states, "n_states", 1),
+        _optional_whole(active_occupied, "active_occupied"),
+        _optional_whole(active_virtual, "active_virtual"),
+        str(state_type), _whole(multiplicity, "multiplicity", 1), str(reference)
+    ,
+        open_shell_search=str(open_shell_search))
 
 
 def optimize(numbers: Sequence[int], positions, charge: float = 0.0,
              multiplicity: int = 1, reference: str = "auto",
              method: str = "mndo", max_iter: int = 200,
-             gtol: float = 1.0e-3, history: int = 8) -> dict:
-    """L-BFGS geometry optimization for any native ground-state method.
+             gtol: float = 1.0e-3, history: int = 8,
+        open_shell_search: str = "standard") -> dict:
+    """L-BFGS geometry optimization for CNDO/2, INDO, MNDO, MNDO/d and MINDO/3.
+
+    ZINDO/S raises ``ValueError``: its energy surface has no physical minimum.
 
     ``gtol`` is the maximum Cartesian gradient-component threshold in eV/Bohr.
     ``max_iter`` and ``history`` control the iteration cap and L-BFGS memory.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.optimize(n, p, float(charge), int(multiplicity),
-                            str(reference), str(method), int(max_iter),
-                            float(gtol), int(history))
+    return _native.optimize(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                            str(reference), str(method), _whole(max_iter, "max_iter", 1),
+                            float(gtol), _whole(history, "history", 1),
+        open_shell_search=str(open_shell_search))
 
 
 def frequencies(numbers: Sequence[int], positions, charge: float = 0.0,
                 multiplicity: int = 1, reference: str = "auto",
-                method: str = "mndo") -> dict:
+                method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Harmonic frequencies from an analytic native-method Hessian."""
     n, p = _as_lists(numbers, positions)
-    return _native.frequencies(n, p, float(charge), int(multiplicity),
-                               str(reference), str(method))
+    return _native.frequencies(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                               str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def hessian(numbers: Sequence[int], positions, charge: float = 0.0,
             multiplicity: int = 1, reference: str = "auto",
-            method: str = "mndo") -> dict:
+            method: str = "mndo",
+        open_shell_search: str = "standard") -> dict:
     """Analytic Cartesian Hessian in Hartree/Bohr2 for any native method.
 
-    Every native method supports RHF/UHF. Open-shell diatomic state-specific
-    Hessians require an explicitly chosen state-averaged or diabatic model.
+    Every native method supports RHF/UHF. For an open-shell diatomic in a
+    degenerate state (OH) the Hessian is that of the symmetry-broken UHF
+    solution the SCF reaches.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.hessian(n, p, float(charge), int(multiplicity),
-                           str(reference), str(method))
+    return _native.hessian(n, p, float(charge), _whole(multiplicity, "multiplicity", 1),
+                           str(reference), str(method),
+        open_shell_search=str(open_shell_search))
 
 
 def excited_states(numbers: Sequence[int], positions, charge: float = 0.0,
                    n_states: int = 10, active_occupied: Optional[int] = None,
                    active_virtual: Optional[int] = None,
                    method: str = "zindo/s", state_type: str = "singlet",
-                   multiplicity: int = 1, reference: str = "auto") -> dict:
+                   multiplicity: int = 1, reference: str = "auto",
+        open_shell_search: str = "standard") -> dict:
     """ZINDO/S vertical excited-state calculation.
 
     ``method`` accepts ``zindo/s``, ``zindos``, ``zindo``, ``indo/s`` and
@@ -194,35 +264,40 @@ def excited_states(numbers: Sequence[int], positions, charge: float = 0.0,
     state-specific NDO charges, dominant configurations, hole/electron
     populations and centroids, and the hole-to-electron centroid (CT) distance.
 
-    The numerical engine is the ordinary 1/4-AO s/p ZINDO/S branch.
-    Transition-metal 9-AO d-shell ZINDO/S and MSINDO-sCIS/UCIS remain gated
-    until their full method-specific Hamiltonians are implemented.
+    Every ZINDO/S element is accepted, including the transition metals of
+    OpenMOPAC's 9-AO (s, p, d) branch.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.excited_states(n, p, float(charge), int(n_states),
-                                  active_occupied, active_virtual,
-                                  str(method), str(state_type), int(multiplicity),
-                                  str(reference))
+    return _native.excited_states(n, p, float(charge), _whole(n_states, "n_states", 1),
+                                  _optional_whole(active_occupied, "active_occupied"),
+                                  _optional_whole(active_virtual, "active_virtual"),
+                                  str(method), str(state_type), _whole(multiplicity, "multiplicity", 1),
+                                  str(reference),
+        open_shell_search=str(open_shell_search))
 
 
 def excited_properties(numbers: Sequence[int], positions, charge: float = 0.0,
                        n_states: int = 10, active_occupied: Optional[int] = None,
                        active_virtual: Optional[int] = None,
                        method: str = "zindo/s", state_type: str = "singlet",
-                       multiplicity: int = 1, reference: str = "auto") -> dict:
+                       multiplicity: int = 1, reference: str = "auto",
+        open_shell_search: str = "standard") -> dict:
     """Alias of :func:`excited_states`, emphasizing the property-rich output."""
     n, p = _as_lists(numbers, positions)
-    return _native.excited_properties(n, p, float(charge), int(n_states),
-                                      active_occupied, active_virtual,
-                                      str(method), str(state_type), int(multiplicity),
-                                      str(reference))
+    return _native.excited_properties(n, p, float(charge), _whole(n_states, "n_states", 1),
+                                      _optional_whole(active_occupied, "active_occupied"),
+                                      _optional_whole(active_virtual, "active_virtual"),
+                                      str(method), str(state_type), _whole(multiplicity, "multiplicity", 1),
+                                      str(reference),
+        open_shell_search=str(open_shell_search))
 
 
 def uv_vis_spectrum(numbers: Sequence[int], positions, charge: float = 0.0,
                     n_states: int = 10, active_occupied: Optional[int] = None,
                     active_virtual: Optional[int] = None,
                     method: str = "zindo/s", multiplicity: int = 1,
-                    reference: str = "auto") -> dict:
+                    reference: str = "auto",
+        open_shell_search: str = "standard") -> dict:
     """Return a ZINDO/S UV-visible stick spectrum and state properties.
 
     Each stick includes excitation energy, wavenumber, wavelength, oscillator
@@ -232,9 +307,11 @@ def uv_vis_spectrum(numbers: Sequence[int], positions, charge: float = 0.0,
     uses spin-orbital UCIS sticks.
     """
     n, p = _as_lists(numbers, positions)
-    return _native.uv_vis_spectrum(n, p, float(charge), int(n_states),
-                                   active_occupied, active_virtual, str(method),
-                                   int(multiplicity), str(reference))
+    return _native.uv_vis_spectrum(n, p, float(charge), _whole(n_states, "n_states", 1),
+                                   _optional_whole(active_occupied, "active_occupied"),
+                                   _optional_whole(active_virtual, "active_virtual"), str(method),
+                                   _whole(multiplicity, "multiplicity", 1), str(reference),
+        open_shell_search=str(open_shell_search))
 
 
 def available_methods() -> list[dict]:

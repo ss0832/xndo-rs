@@ -51,10 +51,37 @@ LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS)", re.I)
 # nothing; the dual-licence pair is kept because both halves are offered.
 MAX_BYTES = 200_000
 
+# Crates that declare MIT but ship no licence file: their notice comes from
+# the upstream repository, kept in third_party/rust-upstream-licenses/ (see
+# SOURCES.md there). Keyed by crate name, or by a prefix ending in "-".
+UPSTREAM_DIR = os.path.join(ROOT, "third_party", "rust-upstream-licenses")
+UPSTREAM = {
+    "equator": "equator-LICENSE",
+    "equator-macro": "equator-LICENSE",
+    "nano-gemm": "nano-gemm-LICENSE",
+    "nano-gemm-": "nano-gemm-LICENSE",
+    "pulp-wasm-simd-flag": "pulp-LICENSE",
+    "faer": "faer-LICENSE",
+    "faer-traits": "faer-LICENSE",
+    "valuable": "valuable-LICENSE",
+}
+
+
+def upstream_file(name):
+    if name in UPSTREAM:
+        return UPSTREAM[name]
+    for key, value in UPSTREAM.items():
+        if key.endswith("-") and name.startswith(key):
+            return value
+    return None
+
 
 def cargo_metadata():
     out = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        # Every feature: the Python wheel is built with `python`, which links
+        # pyo3 and its dependencies into the extension module. The default
+        # feature set leaves them out, and with them their licence texts.
+        ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"],
         capture_output=True, cwd=ROOT, check=True,
     ).stdout
     return json.loads(out.decode("utf-8-sig"))
@@ -74,9 +101,13 @@ def classify_linkage(meta):
     linked, buildtime = set(), set()
 
     def walk(pid, kinds, seen):
-        if pid in seen:
+        # Visited once per (crate, build-only?) state: a crate first reached
+        # through a build dependency must still be walked again when a normal
+        # dependency reaches it, or it and its children would be misfiled.
+        key = (pid, "build" in kinds)
+        if key in seen:
             return
-        seen.add(pid)
+        seen.add(key)
         pkg = packages[pid]
         is_macro = any(t["kind"] == ["proc-macro"] for t in pkg.get("targets", []))
         if "build" in kinds or is_macro:
@@ -118,6 +149,15 @@ def license_files(pkg):
             continue
         with io.open(path, encoding="utf-8", errors="replace") as fh:
             found.append((entry, fh.read()))
+    # A package can ship only the licences of code it bundles (faer ships
+    # COPYING.EIGEN.MPL2 and friends) and not its own; its own licence then
+    # comes from upstream too.
+    own = [name for name, _ in found if re.match(r"^LICEN[CS]E", name, re.I)]
+    if not own:
+        upstream = upstream_file(pkg["name"])
+        if upstream:
+            with io.open(os.path.join(UPSTREAM_DIR, upstream), encoding="utf-8") as fh:
+                found.append(("upstream " + upstream, fh.read()))
     return found
 
 
@@ -166,7 +206,10 @@ def render(meta, packages, linked, buildtime, lock_sha):
         "sources in the Cargo registry. The texts are **verbatim copies of the\n"
         "files each crate ships**, not text synthesised from its declared SPDX\n"
         "expression -- see the script's header for why that distinction matters\n"
-        "for `faer`."
+        "for `faer`. The few crates that declare MIT but ship no licence file\n"
+        "are shown with the licence file of their upstream repository, marked\n"
+        "`upstream`; `third_party/rust-upstream-licenses/SOURCES.md` says where\n"
+        "each came from."
     )
     out.append("")
     out.append(
@@ -183,7 +226,9 @@ def render(meta, packages, linked, buildtime, lock_sha):
     out.append("## Crates")
     out.append("")
     out.append(
-        "`linked` crates are conveyed with every artifact this project produces.\n"
+        "`linked` crates are conveyed with the artifacts this project produces;\n"
+        "the list is taken with every Cargo feature on, so it includes `pyo3` and\n"
+        "the other crates that only the Python wheel links (feature `python`).\n"
         "`build-time` crates are proc-macros and build dependencies: they run on\n"
         "the build machine and are not part of the distributed artifacts. Both are\n"
         "listed; the distinction is recorded, not used to omit anything."

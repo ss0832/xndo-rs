@@ -535,3 +535,29 @@ fn upstream_attribution_documents_are_retained() {
 }
 
 fn _unused(_: &Path) {}
+
+/// The Python wheel links pyo3 and its dependencies into the extension
+/// module (feature `python`). Their licence texts were missing because the
+/// collector read the default feature set only.
+#[test]
+fn the_crates_only_the_python_wheel_links_are_attributed() {
+    let notices = xndo_rs::licenses::THIRD_PARTY_LICENSES_RUST;
+    for name in [
+        "pyo3",
+        "pyo3-ffi",
+        "memoffset",
+        "portable-atomic",
+        "unindent",
+    ] {
+        let row = format!("| `{name}` |");
+        let line = notices
+            .lines()
+            .find(|l| l.starts_with(&row))
+            .unwrap_or_else(|| panic!("{name} is not attributed"));
+        assert!(line.contains("| linked |"), "{name}: {line}");
+        assert!(
+            line.contains("(#text-"),
+            "{name} has no licence text: {line}"
+        );
+    }
+}

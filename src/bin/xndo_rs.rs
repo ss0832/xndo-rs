@@ -9,11 +9,12 @@ use std::process::ExitCode;
 use xndo_rs::constants::ANGSTROM_TO_BOHR;
 use xndo_rs::molden::{write_molden, MoldenCoefficients};
 use xndo_rs::{
-    analytic_hessian, optimize, run_cndo_indo, run_gradient, run_hessian, run_method, run_mindo3,
-    run_nddo_with_parameters, run_zindo_s, vibrational_analysis, vibrational_analysis_from_hessian,
+    optimize, run_cndo_indo, run_gradient, run_hessian, run_method, run_mindo3,
+    run_nddo_with_parameters, run_zindo_s, vibrational_analysis_from_hessian,
     zindo_s_cis_gradients, zindo_s_cis_hessians, zindo_s_cis_spin, zindo_s_ucis,
     zindo_s_ucis_gradients, zindo_s_ucis_hessians, CisSpin, CndoIndoOptions, Method, Mindo3Options,
-    Molecule, NddoOptions, NddoParameters, OptOptions, Reference, ZindoOptions, ZindoParameters,
+    Molecule, NddoOptions, NddoParameters, OpenShellSearch, OptOptions, Reference, ScfAccelerator,
+    ZindoOptions, ZindoParameters,
 };
 
 fn cli_usage() -> &'static str {
@@ -30,9 +31,11 @@ Options:
   --states <n>                    Number of ZINDO/S CIS roots per spin sector (default: 10)
   --state-type <singlet|triplet|both>
                                   ZINDO/S CIS spin sector (default: singlet)
-  --licenses [filter]             Print the attribution documents and exit.
-                                  With a filter, print only matching ones,
-                                  e.g. `--licenses MPL`.
+  --licenses [filter]             As the first argument only (same as the
+                                  `licenses` command): print the attribution
+                                  documents and exit. With a filter, print only
+                                  matching ones, e.g. `--licenses MPL`; a filter
+                                  that matches nothing exits with status 1.
   --molden <path>                 Also write a Molden wavefunction file.
   --molden-coefficients <lowdin|raw>
                                   lowdin (default) back-transforms with
@@ -40,7 +43,11 @@ Options:
                                   the Gaussians in the file; raw writes the
                                   engine's coefficients unchanged, which they
                                   are not.
-  --no-diis                       Disable MNDO/MNDO-d DIIS
+  --no-diis                       Plain SCF iteration without DIIS, every method
+  --open-shell-search <standard|extended>
+                                  Open-shell SCF search: standard (default) tries
+                                  two starts; extended tries three starts with two
+                                  accelerators and keeps the lowest solution
   --opt-max-iter <n>              Optimization iteration limit (default: 200)
   --opt-gtol <x>                  Max-gradient convergence in eV/Bohr (default: 1e-3)
   --opt-history <n>               L-BFGS history length (default: 8)
@@ -54,9 +61,9 @@ Executable method strings by API:
     MINDO/3  : mindo3 | mindo/3 | mindo
     ZINDO/S  : zindo/s | zindos | zindo | indo/s | indos
 
-  molden (wavefunction file; s/p everywhere, d for MNDO/d):
-    All six native ground-state methods listed above, except that ZINDO/S
-    rejects elements needing its unimplemented d branch.
+  molden (wavefunction file; s/p everywhere, d for MNDO/d and for the
+  ZINDO/S transition metals):
+    All six native ground-state methods listed above.
 
   orbitals (orbital energies, occupations, HOMO/LUMO and the gap):
     All six native ground-state methods listed above.
@@ -70,7 +77,8 @@ Executable method strings by API:
     ZINDO/S  : zindo/s | zindos | zindo | indo/s | indos
 
   optimize:
-    All six native ground-state methods listed above.
+    CNDO/2, INDO, MNDO, MNDO/d and MINDO/3. ZINDO/S is refused: its energy
+    surface has no physical minimum.
 
   uv-vis, spectrum, excited-properties, excited-gradient, excited-hessian:
     ZINDO/S  : zindo/s | zindos | zindo | indo/s | indos
@@ -104,6 +112,41 @@ struct Cli {
     opt_history: usize,
     molden: Option<String>,
     molden_raw: bool,
+    /// Whether `--states` / `--state-type` were given, so that a command they
+    /// cannot apply to refuses them instead of dropping them.
+    states_given: bool,
+    state_type_given: bool,
+    /// Whether an `--opt-*` flag or `--molden-coefficients` was given.
+    opt_given: bool,
+    molden_coefficients_given: bool,
+    open_shell_search: OpenShellSearch,
+}
+
+const GROUND_COMMANDS: [&str; 8] = [
+    "energy",
+    "charges",
+    "orbitals",
+    "gradient",
+    "hessian",
+    "frequencies",
+    "optimize",
+    "molden",
+];
+const EXCITED_COMMANDS: [&str; 5] = [
+    "uv-vis",
+    "spectrum",
+    "excited-properties",
+    "excited-gradient",
+    "excited-hessian",
+];
+
+/// The plain-iteration switch, shared by every engine's options.
+fn accelerator(cli: &Cli) -> ScfAccelerator {
+    if cli.use_diis {
+        ScfAccelerator::AdiisCdiis
+    } else {
+        ScfAccelerator::None
+    }
 }
 
 fn parse_reference(value: &str) -> Result<Reference, String> {
@@ -125,13 +168,23 @@ fn parse_args() -> Result<Cli, String> {
         // next token as every flag's value: a bare `--licenses` there would
         // swallow the following argument, or fail for want of one. Same shape
         // as the `--no-diis` special case.
-        xndo_rs::print_licenses(args.next().as_deref());
-        std::process::exit(0);
+        let filter = args.next();
+        if let Some(extra) = args.next() {
+            return Err(format!(
+                "unexpected argument after the licence filter: {extra}"
+            ));
+        }
+        // A filter that matches nothing is an error, like any other bad input.
+        let matched = xndo_rs::print_licenses(filter.as_deref());
+        std::process::exit(if matched == 0 { 1 } else { 0 });
     }
     if command == "--help" || command == "-h" {
         return Err(String::new());
     }
     if command == "methods" {
+        if let Some(extra) = args.next() {
+            return Err(format!("methods takes no arguments (got {extra})"));
+        }
         return Ok(Cli {
             command,
             path: None,
@@ -147,6 +200,11 @@ fn parse_args() -> Result<Cli, String> {
             opt_history: 8,
             molden: None,
             molden_raw: false,
+            states_given: false,
+            state_type_given: false,
+            opt_given: false,
+            molden_coefficients_given: false,
+            open_shell_search: OpenShellSearch::Standard,
         });
     }
     let path = args
@@ -167,6 +225,11 @@ fn parse_args() -> Result<Cli, String> {
         opt_history: 8,
         molden: None,
         molden_raw: false,
+        states_given: false,
+        state_type_given: false,
+        opt_given: false,
+        molden_coefficients_given: false,
+        open_shell_search: OpenShellSearch::Standard,
     };
     while let Some(flag) = args.next() {
         if flag == "--no-diis" {
@@ -198,11 +261,18 @@ fn parse_args() -> Result<Cli, String> {
             "--states" => {
                 cli.states = value
                     .parse()
-                    .map_err(|_| format!("invalid state count: {value}"))?
+                    .map_err(|_| format!("invalid state count: {value}"))?;
+                cli.states_given = true;
             }
             "--reference" => cli.reference = parse_reference(&value)?,
+            "--open-shell-search" => {
+                cli.open_shell_search = OpenShellSearch::parse(&value).ok_or_else(|| {
+                    format!("--open-shell-search must be standard or extended (got {value:?})")
+                })?
+            }
             "--molden" => cli.molden = Some(value),
             "--molden-coefficients" => {
+                cli.molden_coefficients_given = true;
                 cli.molden_raw = match value.trim().to_ascii_lowercase().as_str() {
                     "lowdin" => false,
                     "raw" | "raw-zdo" => true,
@@ -214,6 +284,7 @@ fn parse_args() -> Result<Cli, String> {
                 };
             }
             "--opt-max-iter" => {
+                cli.opt_given = true;
                 cli.opt_max_iter = value
                     .parse()
                     .map_err(|_| format!("invalid optimization iteration limit: {value}"))?;
@@ -222,6 +293,7 @@ fn parse_args() -> Result<Cli, String> {
                 }
             }
             "--opt-gtol" => {
+                cli.opt_given = true;
                 cli.opt_gtol = value
                     .parse()
                     .map_err(|_| format!("invalid optimization gradient tolerance: {value}"))?;
@@ -230,6 +302,7 @@ fn parse_args() -> Result<Cli, String> {
                 }
             }
             "--opt-history" => {
+                cli.opt_given = true;
                 cli.opt_history = value
                     .parse()
                     .map_err(|_| format!("invalid L-BFGS history length: {value}"))?;
@@ -245,6 +318,7 @@ fn parse_args() -> Result<Cli, String> {
                     ));
                 }
                 cli.state_type = key;
+                cli.state_type_given = true;
             }
             _ => return Err(format!("unknown option: {flag}\n\n{}", cli_usage())),
         }
@@ -309,8 +383,37 @@ fn nddo_options(cli: &Cli) -> NddoOptions {
         multiplicity: cli.multiplicity,
         reference: cli.reference,
         use_diis: cli.use_diis,
+        open_shell_search: cli.open_shell_search,
         ..NddoOptions::default()
     }
+}
+
+fn write_molden_file(
+    cli: &Cli,
+    molecule: &Molecule,
+    target: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mode = if cli.molden_raw {
+        MoldenCoefficients::RawZdo
+    } else {
+        MoldenCoefficients::LowdinBackTransformed
+    };
+    write_molden(
+        Path::new(target),
+        molecule,
+        cli.method,
+        &nddo_options(cli),
+        mode,
+    )?;
+    println!("Molden file: {target}");
+    if cli.molden_raw {
+        println!(
+            "  WARNING: raw ZDO coefficients; the orbitals in this file are not\n  \
+             orthonormal over its own basis, so its density does not integrate\n  \
+             to the electron count."
+        );
+    }
+    Ok(())
 }
 
 fn requested_spins(state_type: &str) -> Result<Vec<CisSpin>, String> {
@@ -351,8 +454,13 @@ fn print_spectrum(
                 .dominant
                 .iter()
                 .map(|c| {
+                    let tag = match c.channel {
+                        Some("alpha") => "a",
+                        Some("beta") => "b",
+                        _ => "",
+                    };
                     format!(
-                        "{}->{}:{:+.4}",
+                        "{}{tag}->{}{tag}:{:+.4}",
                         c.occupied, c.virtual_orbital, c.coefficient
                     )
                 })
@@ -413,6 +521,34 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !cli.method.supports_energy() {
         return Err(cli.method.execution_error().into());
     }
+    let command = cli.command.as_str();
+    let excited = EXCITED_COMMANDS.contains(&command);
+    if !excited && !GROUND_COMMANDS.contains(&command) {
+        return Err(format!("unknown command `{command}`; run `xndo_rs_cli --help`").into());
+    }
+    if excited && cli.method != Method::ZindoS {
+        return Err(format!(
+            "`{command}` is an excited-state command and requires --method zindo/s"
+        )
+        .into());
+    }
+    if cli.opt_given && command != "optimize" {
+        return Err("--opt-max-iter, --opt-gtol and --opt-history apply only to `optimize`".into());
+    }
+    if cli.molden_coefficients_given && command != "molden" && cli.molden.is_none() {
+        return Err("--molden-coefficients applies only when a Molden file is written (`molden` or --molden)".into());
+    }
+    if (cli.states_given || cli.state_type_given) && !excited {
+        return Err(
+            "--states and --state-type apply only to the ZINDO/S excited-state commands".into(),
+        );
+    }
+    if cli.state_type_given && (cli.reference == Reference::Uhf || cli.multiplicity != 1) {
+        return Err(
+            "--state-type selects RHF-CIS singlets or triplets; a UHF reference uses UCIS, whose states have no such label"
+                .into(),
+        );
+    }
     let path = cli.path.as_deref().ok_or("missing XYZ file")?;
     let molecule = Molecule::from_xyz_file(path, cli.charge)?.with_multiplicity(cli.multiplicity);
 
@@ -434,7 +570,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or("optimized");
         let output = input.with_file_name(format!(
             "{stem}.{}.opt.xyz",
-            cli.method.as_str().to_ascii_lowercase().replace('/', "d")
+            // "MNDO/d" -> "mndod", "CNDO/2" -> "cndo2": drop the separator
+            // rather than spell it as another "d".
+            cli.method.as_str().to_ascii_lowercase().replace('/', "")
         ));
         write_xyz(&output, &result.molecule, cli.method)?;
         println!(
@@ -443,6 +581,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         );
         println!("Final energy: {:.12} eV", result.energy_ev);
         println!("Optimized geometry: {}", output.display());
+        // `--molden` describes the optimized geometry, the one just written.
+        if let Some(target) = &cli.molden {
+            write_molden_file(&cli, &result.molecule, target)?;
+        }
         return Ok(());
     }
 
@@ -461,26 +603,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         cli.molden.clone()
     };
     if let Some(target) = &molden_target {
-        let mode = if cli.molden_raw {
-            MoldenCoefficients::RawZdo
-        } else {
-            MoldenCoefficients::LowdinBackTransformed
-        };
-        write_molden(
-            Path::new(target),
-            &molecule,
-            cli.method,
-            &nddo_options(&cli),
-            mode,
-        )?;
-        println!("Molden file: {target}");
-        if cli.molden_raw {
-            println!(
-                "  WARNING: raw ZDO coefficients; the orbitals in this file are not\n  \
-                 orthonormal over its own basis, so its density does not integrate\n  \
-                 to the electron count."
-            );
-        }
+        write_molden_file(&cli, &molecule, target)?;
         if cli.command == "molden" {
             return Ok(());
         }
@@ -595,6 +718,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 multiplicity: cli.multiplicity,
                 reference: cli.reference,
                 n_states: cli.states,
+                accelerator: accelerator(&cli),
+                open_shell_search: cli.open_shell_search,
                 ..ZindoOptions::default()
             };
             match cli.command.as_str() {
@@ -699,6 +824,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     charge: cli.charge,
                     multiplicity: cli.multiplicity,
                     reference: cli.reference,
+                    accelerator: accelerator(&cli),
+                    open_shell_search: cli.open_shell_search,
                     ..CndoIndoOptions::default()
                 };
                 let r = run_cndo_indo(&molecule, cli.method, &opts)?;
@@ -749,6 +876,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     charge: cli.charge,
                     multiplicity: cli.multiplicity,
                     reference: cli.reference,
+                    accelerator: accelerator(&cli),
+                    open_shell_search: cli.open_shell_search,
                     ..Mindo3Options::default()
                 };
                 let r = run_mindo3(&molecule, &opts)?;
@@ -790,12 +919,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Method::Mndo | Method::MndoD => {
-            if matches!(
-                cli.command.as_str(),
-                "uv-vis" | "spectrum" | "excited-properties"
-            ) {
-                return Err("excited-state properties currently require --method zindo/s".into());
-            }
             let params = NddoParameters::for_method(cli.method)?;
             let options = nddo_options(&cli);
             match cli.command.as_str() {
@@ -833,25 +956,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         r.dipole_debye.x, r.dipole_debye.y, r.dipole_debye.z, r.dipole_magnitude
                     );
                 }
-                "frequencies" => {
-                    let r = vibrational_analysis(&molecule, &params, &options, 1.0e-3)?;
-                    for (i, f) in r.frequencies_cm.iter().enumerate() {
-                        println!("{:>5} {:>20.8}", i + 1, f);
-                    }
-                }
-                "hessian" => {
-                    let h = analytic_hessian(&molecule, &params, &options, 1.0e-3)?;
-                    for i in 0..h.rows {
-                        for j in 0..h.cols {
-                            if j > 0 {
-                                print!(" ");
-                            }
-                            print!("{:.10e}", h[(i, j)]);
-                        }
-                        println!();
-                    }
-                }
-                _ => unreachable!(),
+                other => return Err(format!("{} does not support `{other}`", cli.method).into()),
             }
         }
         other => return Err(other.execution_error().into()),

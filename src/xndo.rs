@@ -18,6 +18,7 @@ use crate::mindo3::{
 };
 use crate::orbitals::OrbitalEnergies;
 use crate::params::NddoParameters;
+use crate::scf::ScfAccelerator;
 use crate::scf::{run_nddo_with_parameters, NddoOptions, NddoResult};
 use crate::system::Molecule;
 use crate::zindo::{
@@ -103,62 +104,80 @@ pub struct MethodHessianResult {
     pub hessian: Matrix,
 }
 
-fn cndo_options(options: &NddoOptions) -> CndoIndoOptions {
-    CndoIndoOptions {
-        charge: options.charge,
-        multiplicity: options.multiplicity,
-        reference: options.reference,
-        max_scf: options.max_scf,
-        e_tol_ev: options.e_tol,
-        p_tol: options.p_tol,
-        damping: if options.damping == 0.0 {
-            0.20
-        } else {
-            options.damping
-        },
-        accelerator: options.accelerator,
-        adiis_switch: options.adiis_switch,
-        scf_memory_mb: options.scf_memory_mb,
+/// The CNDO/2, INDO and MINDO/3 bases have no d orbitals, so a d-orbital
+/// penalty has nothing to act on there.
+fn reject_d_penalty(options: &NddoOptions, method: &str) -> Result<()> {
+    if options.d_penalty_start != 0.0 || options.d_penalty_iters != 0 {
+        return Err(XndoError::InvalidInput(format!(
+            "d_penalty_start and d_penalty_iters act on d orbitals, and the {method} basis has none"
+        )));
+    }
+    Ok(())
+}
+
+fn accelerator_of(options: &NddoOptions) -> ScfAccelerator {
+    // `use_diis = false` means plain iteration for every engine.
+    if options.use_diis {
+        options.accelerator
+    } else {
+        ScfAccelerator::None
     }
 }
 
-fn mindo_options(options: &NddoOptions) -> Mindo3Options {
-    Mindo3Options {
+fn cndo_options(options: &NddoOptions) -> Result<CndoIndoOptions> {
+    reject_d_penalty(options, "CNDO/2 and INDO")?;
+    Ok(CndoIndoOptions {
         charge: options.charge,
         multiplicity: options.multiplicity,
         reference: options.reference,
         max_scf: options.max_scf,
         e_tol_ev: options.e_tol,
         p_tol: options.p_tol,
-        damping: if options.damping == 0.0 {
-            0.20
-        } else {
-            options.damping
-        },
-        accelerator: options.accelerator,
+        damping: options.damping,
+        level_shift_ev: options.level_shift_ev,
+        accelerator: accelerator_of(options),
+        open_shell_search: options.open_shell_search,
         adiis_switch: options.adiis_switch,
         scf_memory_mb: options.scf_memory_mb,
-    }
+    })
 }
 
-fn zindo_options(options: &NddoOptions) -> ZindoOptions {
-    ZindoOptions {
+fn mindo_options(options: &NddoOptions) -> Result<Mindo3Options> {
+    reject_d_penalty(options, "MINDO/3")?;
+    Ok(Mindo3Options {
         charge: options.charge,
         multiplicity: options.multiplicity,
         reference: options.reference,
         max_scf: options.max_scf,
         e_tol_ev: options.e_tol,
         p_tol: options.p_tol,
-        damping: if options.damping == 0.0 {
-            0.20
-        } else {
-            options.damping
-        },
-        accelerator: options.accelerator,
+        damping: options.damping,
+        level_shift_ev: options.level_shift_ev,
+        accelerator: accelerator_of(options),
+        open_shell_search: options.open_shell_search,
+        adiis_switch: options.adiis_switch,
+        scf_memory_mb: options.scf_memory_mb,
+    })
+}
+
+fn zindo_options(options: &NddoOptions) -> Result<ZindoOptions> {
+    Ok(ZindoOptions {
+        charge: options.charge,
+        multiplicity: options.multiplicity,
+        reference: options.reference,
+        max_scf: options.max_scf,
+        e_tol_ev: options.e_tol,
+        p_tol: options.p_tol,
+        damping: options.damping,
+        level_shift_ev: options.level_shift_ev,
+        d_penalty_start: options.d_penalty_start,
+        d_penalty_iters: options.d_penalty_iters,
+        accelerator: accelerator_of(options),
+        open_shell_search: options.open_shell_search,
         adiis_switch: options.adiis_switch,
         scf_memory_mb: options.scf_memory_mb,
         ..ZindoOptions::default()
-    }
+    })
 }
 
 /// Run the analytic ground-state gradient for any native method that supports it.
@@ -169,7 +188,7 @@ pub fn run_gradient(
 ) -> Result<MethodGradientResult> {
     let (energy_ev, gradient, iterations, unrestricted, heat_of_formation_kcal) = match method {
         Method::Cndo2 | Method::Indo => {
-            let (result, gradient) = cndo_indo_gradient(molecule, method, &cndo_options(options))?;
+            let (result, gradient) = cndo_indo_gradient(molecule, method, &cndo_options(options)?)?;
             (
                 result.total_ev,
                 gradient,
@@ -190,7 +209,7 @@ pub fn run_gradient(
             )
         }
         Method::Mindo3 => {
-            let (result, gradient) = mindo3_gradient(molecule, &mindo_options(options))?;
+            let (result, gradient) = mindo3_gradient(molecule, &mindo_options(options)?)?;
             (
                 result.total_ev,
                 gradient,
@@ -201,7 +220,7 @@ pub fn run_gradient(
         }
         Method::ZindoS => {
             let params = ZindoParameters::cached()?;
-            let (result, gradient) = zindo_gradient(molecule, params, &zindo_options(options))?;
+            let (result, gradient) = zindo_gradient(molecule, params, &zindo_options(options)?)?;
             (
                 result.total_ev,
                 gradient,
@@ -230,20 +249,84 @@ pub fn run_hessian(
     method: Method,
     options: &NddoOptions,
 ) -> Result<MethodHessianResult> {
+    // The cutoff screens distant atom pairs out of the MNDO CPHF, trading a
+    // little accuracy for time on very large molecules. The CNDO/2, INDO,
+    // MINDO/3 and ZINDO/S Hessians have no such screen: they are always the
+    // exact analytic Hessian, so a cutoff there would be dropped unused.
+    if options.hessian_cutoff.is_some() && !matches!(method, Method::Mndo | Method::MndoD) {
+        return Err(XndoError::InvalidInput(format!(
+            "hessian_cutoff screens the MNDO and MNDO/d response only; the {method} Hessian is always exact"
+        )));
+    }
+    // The CNDO/2, INDO and MINDO/3 responses are solved as one dense
+    // occupied-virtual system, n_ov^2 doubles plus one column per coordinate.
+    // Check it against `hessian_memory_mb` before building it, as the MNDO
+    // Hessian checks its workspace, rather than ignore the limit.
+    if matches!(method, Method::Cndo2 | Method::Indo | Method::Mindo3)
+        && options.hessian_memory_mb > 0
+    {
+        let mut nao = 0usize;
+        let charge = if options.charge != 0.0 {
+            options.charge
+        } else {
+            molecule.charge
+        };
+        let mut electrons = -charge.round();
+        for atom in &molecule.atoms {
+            let (norb, core) = if method == Method::Mindo3 {
+                let e = crate::mindo3::element(atom.z)?;
+                (e.n_orb, e.core_charge)
+            } else {
+                let e = crate::cndo_indo::element(atom.z)?;
+                (e.n_orb, e.core_charge)
+            };
+            nao += norb;
+            electrons += core;
+        }
+        let electrons = electrons.max(0.0) as usize;
+        let unpaired = options
+            .multiplicity
+            .max(molecule.multiplicity)
+            .saturating_sub(1);
+        let n_beta = electrons.saturating_sub(unpaired) / 2;
+        let n_alpha = electrons - n_beta;
+        let nov = if unpaired == 0 && options.reference != crate::scf::Reference::Uhf {
+            n_beta * nao.saturating_sub(n_beta)
+        } else {
+            n_alpha * nao.saturating_sub(n_alpha) + n_beta * nao.saturating_sub(n_beta)
+        };
+        let doubles = nov
+            .saturating_mul(nov)
+            .saturating_add(nov.saturating_mul(3 * molecule.atoms.len()));
+        let bytes = doubles.saturating_mul(8);
+        let limit = options.hessian_memory_mb.saturating_mul(1024 * 1024);
+        if bytes > limit {
+            return Err(XndoError::ResourceLimit {
+                operation: "the dense response system of the CNDO/2, INDO or MINDO/3 Hessian",
+                required_mb: bytes.div_ceil(1024 * 1024),
+                limit_mb: options.hessian_memory_mb,
+            });
+        }
+    }
     let hessian = match method {
+        // The response equations need a well-converged reference: on an
+        // open-shell diatomic (OH) the CNDO/2 response at the default SCF
+        // tolerances was singular, and at the MNDO Hessian's tolerances it
+        // agrees with finite differences of the gradient.
         Method::Cndo2 | Method::Indo => {
-            cndo_indo_hessian(molecule, method, &cndo_options(options))?.2
+            let tight = crate::hessian::tighten_scf_for_hessian(options);
+            cndo_indo_hessian(molecule, method, &cndo_options(&tight)?)?.2
         }
         Method::Mndo | Method::MndoD => {
             let params = NddoParameters::cached_for_method(method)?;
             nddo_hessian(molecule, params, options, 1.0e-3)?
         }
-        Method::Mindo3 => mindo3_hessian(molecule, &mindo_options(options))?.2,
+        Method::Mindo3 => mindo3_hessian(molecule, &mindo_options(options)?)?.2,
         Method::ZindoS => {
             zindo_hessian(
                 molecule,
                 ZindoParameters::cached()?,
-                &zindo_options(options),
+                &zindo_options(options)?,
             )?
             .2
         }
@@ -277,7 +360,7 @@ pub fn run_method(
 ) -> Result<CalculationResult> {
     match method {
         Method::Cndo2 | Method::Indo => {
-            let opts = cndo_options(nddo_options);
+            let opts = cndo_options(nddo_options)?;
             Ok(CalculationResult::CndoIndo(run_cndo_indo(
                 molecule, method, &opts,
             )?))
@@ -288,12 +371,12 @@ pub fn run_method(
             nddo_options,
         )?)),
         Method::Mindo3 => {
-            let opts = mindo_options(nddo_options);
+            let opts = mindo_options(nddo_options)?;
             Ok(CalculationResult::Mindo3(run_mindo3(molecule, &opts)?))
         }
         Method::ZindoS => {
             let params = ZindoParameters::cached()?;
-            let opts = zindo_options(nddo_options);
+            let opts = zindo_options(nddo_options)?;
             Ok(CalculationResult::ZindoS(run_zindo_s(
                 molecule, params, &opts,
             )?))

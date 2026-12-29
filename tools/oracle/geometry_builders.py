@@ -237,6 +237,45 @@ def water_cluster(n, spacing=3.0):
     return atoms
 
 
+def rotated(atoms, alpha_deg, beta_deg, gamma_deg):
+    """A rigid rotation of ``atoms``: ``gamma`` about z, then ``beta`` about x,
+    then ``alpha`` about z (z-x-z Euler angles, degrees).
+
+    For checking agreement at an orientation other than the one a builder
+    produces, which matters where a model is not rotationally invariant.
+    """
+    a, b, c = (math.radians(v) for v in (alpha_deg, beta_deg, gamma_deg))
+
+    def rz(t, v):
+        return (v[0] * math.cos(t) - v[1] * math.sin(t), v[0] * math.sin(t) + v[1] * math.cos(t), v[2])
+
+    def rx(t, v):
+        return (v[0], v[1] * math.cos(t) - v[2] * math.sin(t), v[1] * math.sin(t) + v[2] * math.cos(t))
+
+    out = []
+    for sym, x, y, z in atoms:
+        v = rz(a, rx(b, rz(c, (x, y, z))))
+        out.append(atom(sym, *v))
+    return out
+
+
+def ligated(centre, arms):
+    """A centre with diatomic ligands: ``arms`` is ``[(unit_vector, (sym1, r1),
+    (sym2, r2)), ...]``, the first atom ``r1`` from the centre along the vector
+    and the second ``r2`` beyond it. ``(sym2, r2)`` may be ``None``.
+
+    Builds carbonyls and cyanides, M-C-O and M-C-N, as a chain of bond lengths.
+    """
+    atoms = [atom(centre)]
+    for vector, first, second in arms:
+        u = _unit(vector)
+        atoms.append(atom(first[0], *(first[1] * c for c in u)))
+        if second is not None:
+            r = first[1] + second[1]
+            atoms.append(atom(second[0], *(r * c for c in u)))
+    return atoms
+
+
 def to_xyz_field(atoms):
     """Encode a geometry into the single TSV `geometry` column.
 

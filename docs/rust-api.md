@@ -1,7 +1,7 @@
 # Rust API
 
 This document describes every item re-exported from the `xndo_rs` crate root
-in version 0.3.0. A final module map also identifies the lower-level public
+in version 1.0.0. A final module map also identifies the lower-level public
 modules. The crate has `#![forbid(unsafe_code)]`.
 
 ## Units and result convention
@@ -200,8 +200,8 @@ pub struct Molecule {
 ```
 
 `Molecule::new(atoms)` creates a neutral singlet. Builder methods
-`with_charge` and `with_multiplicity` update those values; multiplicity is
-clamped to at least one. `len`, `is_empty`, and `total_nuclear_charge` inspect
+`with_charge` and `with_multiplicity` update those values; a multiplicity of
+zero is stored as given and refused by every engine. `len`, `is_empty`, and `total_nuclear_charge` inspect
 the geometry. `from_xyz_str(text, charge)` and `from_xyz_file(path, charge)`
 read Angstrom XYZ coordinates. `symbol_to_z` accepts symbols or atomic-number
 text; `z_to_symbol` performs the reverse lookup.
@@ -252,24 +252,29 @@ CDIIS, or the robust A-DIIS-to-CDIIS hybrid.
 |---|---:|---|
 | `charge` | `0.0` | Molecular charge. |
 | `multiplicity` | `1` | `2S + 1`. |
-| `max_scf` | `200` | Maximum SCF iterations. |
+| `max_scf` | `300` | Maximum SCF iterations (the same default in every engine). |
 | `e_tol` | `1e-8` | Energy convergence tolerance. |
 | `p_tol` | `1e-7` | Density convergence tolerance. |
-| `use_diis` | `true` | Legacy master switch; false forces no accelerator. |
-| `accelerator` | `AdiisCdiis` | SCF extrapolation strategy. |
+| `use_diis` | `true` | Legacy master switch; false forces plain iteration in every engine. |
+| `accelerator` | `AdiisCdiis` | SCF extrapolation strategy. MNDO and MNDO/d run plain iteration for any molecule that contains helium, whatever is set here: MOPAC's He parameters have p orbitals but an s-only core attraction, and an extrapolated path can end on a different charge-transfer solution from the one MOPAC reaches. |
+| `open_shell_search` | `Standard` | How widely an open-shell SCF (unequal alpha and beta counts) looks for the lowest solution, every method. `Standard` runs two starts with `accelerator`, as 0.3.0 did, and can stop on a higher of several SCF solutions (see `docs/methods.md`). `Extended` adds a third start (separated high-spin atoms) and runs every start with CDIIS as well (unless plain iteration was asked for, which it keeps), tests every converged run for UHF instability, and keeps the lowest of up to six, so it is never above `Standard`; it costs about three times as many SCF runs. Closed shells are unaffected. Gradients, Hessians, optimization and UCIS use the solution this setting selects. |
 | `adiis_switch` | `0.1` | Commutator threshold for switching to CDIIS. |
 | `reference` | `Auto` | RHF/UHF selection. |
-| `level_shift_ev` | `0.0` | Virtual-space level shift. |
-| `damping` | `0.0` | Old-density fraction in `[0, 1)`. |
-| `d_penalty_start` | `0.0` | Initial transition-metal d-orbital Fock penalty, eV. |
-| `d_penalty_iters` | `0` | Linear penalty annealing length. |
-| `hessian_cutoff` | `None` | Optional CPHF pair cutoff radius, Bohr. |
-| `hessian_memory_mb` | `1024` | Soft Hessian-workspace limit; zero disables. |
-| `integral_memory_mb` | `0` | Pair-cache limit; zero uses the process default. |
+| `level_shift_ev` | `0.0` | Virtual-space level shift in eV, RHF and UHF, every method. It changes only the path to the solution; the converged energy, gradient, Hessian and the reported orbital energies are those of the unshifted Fock matrix. |
+| `damping` | `0.0` | Old-density fraction in `[0, 1)`, RHF and UHF, every method, with or without an accelerator; path only, like the shift. `0` means none, except that the CNDO/2, INDO, MINDO/3 and ZINDO/S engines use `0.20` under plain iteration (`use_diis = false` or `accelerator = None`). A value outside `[0, 1)` is rejected. |
+| `d_penalty_start` | `0.0` | Transition-metal d-orbital Fock penalty in eV at the first iteration, annealed to zero; no iteration with the penalty on counts as converged, so the solution is the unpenalised one. ZINDO/S transition metals, RHF and UHF. It is refused for a molecule without transition-metal d orbitals, which covers every CNDO/2, INDO, MINDO/3, MNDO and MNDO/d molecule (MNDO and MNDO/d carry no transition metal; see the MNDO element note in `docs/methods.md`), when `d_penalty_iters` is set without it, and when `d_penalty_iters` is not below `max_scf`. |
+| `d_penalty_iters` | `0` | Iterations over which `d_penalty_start` anneals to zero. |
+| `hessian_cutoff` | `None` | Optional CPHF pair cutoff radius, Bohr. MNDO and MNDO/d only; the other methods' Hessians are always exact and reject a cutoff. |
+| `hessian_memory_mb` | `1024` | Soft Hessian-workspace limit; zero disables. MNDO and MNDO/d size their CPHF workspace to it; CNDO/2, INDO and MINDO/3 refuse with `ResourceLimit` when their dense response system (n_ov^2 doubles) would exceed it. ZINDO/S does not use it. |
+| `integral_memory_mb` | `0` | Pair-cache limit; zero uses the process default. MNDO and MNDO/d; the other engines have no pair cache. |
 | `scf_memory_mb` | `512` | SCF accelerator-history limit; zero disables. |
 
 When `integral_memory_mb == 0`, `XNDO_MAX_PAIR_CACHE_MB` can override the
 process default; otherwise the default pair-cache ceiling is 4 GiB.
+
+When `hessian_cutoff` is `None`, the environment variable `XNDO_HESS_CUTOFF`
+(a radius in Bohr) turns the same MNDO/MNDO-d cutoff on for the whole
+process. Leave it unset for the exact Hessian.
 
 ### `NddoResult`
 
@@ -401,8 +406,9 @@ pub fn optimize(
 ) -> Result<OptResult>
 ```
 
-This is the single unified L-BFGS optimizer for CNDO/2, INDO, MNDO, MNDO/d,
-MINDO/3, and ZINDO/S. Trial geometries use the unified single-point dispatcher;
+This is the single unified L-BFGS optimizer for CNDO/2, INDO, MNDO, MNDO/d
+and MINDO/3. ZINDO/S returns `XndoError::InvalidInput`: its energy surface
+has no physical minimum (see `docs/methods.md`). Trial geometries use the unified single-point dispatcher;
 accepted geometries use the matching analytic gradient dispatcher. Registered
 methods without an engine return `XndoError::InvalidInput` and are never
 substituted.
@@ -433,8 +439,11 @@ CNDO/2 table supports H/Li/C/N/O/S; INDO supports H/Li/C/N/O. RHF and the
 spin-resolved UHF extension are available.
 
 `CndoIndoOptions` fields are `charge`, `multiplicity`, `reference`, `max_scf`,
-`e_tol_ev`, `p_tol`, and `damping`; defaults are `0`, `1`, `Auto`, `300`,
-`1e-8`, `1e-7`, and `0.20`.
+`e_tol_ev`, `p_tol`, `damping`, `level_shift_ev`, `accelerator`,
+`open_shell_search`, `adiis_switch`, and `scf_memory_mb`; defaults are `0`,
+`1`, `Auto`, `300`, `1e-8`, `1e-7`, `0` (`0.20` under plain iteration), `0`,
+`AdiisCdiis`, `Standard`, `0.1`, and `512`. `damping` and `level_shift_ev` mean what they mean in
+`NddoOptions`.
 
 `CndoIndoResult` fields are `method`, `density`, `fock`, optional `fock_beta`,
 `mo_coeff`, optional `mo_coeff_beta`, `mo_energies_ev`, optional
@@ -462,8 +471,11 @@ pub fn mindo3_pair(za: u8, zb: u8) -> Result<(f64, f64)>
 ```
 
 `Mindo3Options` fields are `charge`, `multiplicity`, `reference`, `max_scf`,
-`e_tol_ev`, `p_tol`, and `damping`; defaults are `0`, `1`, `Auto`, `250`,
-`1e-8`, `1e-7`, and `0.20`.
+`e_tol_ev`, `p_tol`, `damping`, `level_shift_ev`, `accelerator`,
+`open_shell_search`, `adiis_switch`, and `scf_memory_mb`; defaults are `0`,
+`1`, `Auto`, `300`, `1e-8`, `1e-7`, `0` (`0.20` under plain iteration), `0`,
+`AdiisCdiis`, `Standard`, `0.1`, and `512`. `damping` and `level_shift_ev` mean what they mean in
+`NddoOptions`.
 
 `Mindo3Result` fields are `density`, `fock`, optional `fock_beta`, `mo_coeff`,
 optional `mo_coeff_beta`, `mo_energies_ev`, optional `mo_energies_beta_ev`,
@@ -490,9 +502,15 @@ atomic numbers enabled by the one-/four-AO implementation.
 `n_s`, `n_p`, `n_d`, and `mass`.
 
 `ZindoOptions` fields are `charge`, `multiplicity`, `reference`, `max_scf`,
-`e_tol_ev`, `p_tol`, `damping`, `n_states`, `active_occupied`, and
-`active_virtual`. Defaults are `0`, `1`, `Auto`, `250`, `1e-8`, `1e-7`,
-`0.20`, `10`, `None`, and `None`.
+`e_tol_ev`, `p_tol`, `damping`, `level_shift_ev`, `d_penalty_start`,
+`d_penalty_iters`, `accelerator`, `open_shell_search`, `adiis_switch`,
+`scf_memory_mb`, `n_states`, `active_occupied`, and `active_virtual`.
+Defaults are `0`, `1`, `Auto`, `300`, `1e-8`, `1e-7`, `0` (`0.20` under
+plain iteration), `0`, `0`, `0`, `AdiisCdiis`, `Standard`, `0.1`, `512`,
+`10`, `None`, and `None`. The SCF controls
+mean what they mean in `NddoOptions`. An active window whose edge would split
+a set of degenerate orbitals (within 1e-4 eV) is refused with
+`InvalidInput`, naming the count that includes the whole set.
 
 ```rust
 pub fn run_zindo_s(
@@ -519,7 +537,9 @@ the CI `coefficient`.
 
 `ExcitedState` exposes:
 
-- `spin`, `spin_multiplicity`, and `s2_expectation`;
+- `spin`, `spin_multiplicity`, and `s2_expectation` (for UCIS states, which
+  are not spin eigenfunctions, `spin_multiplicity` is `0` and
+  `s2_expectation` is NaN);
 - vertical `energy_ev`, `energy_cm1`, and optional `wavelength_nm`;
 - `state_total_energy_ev` and `state_total_energy_hartree`;
 - `oscillator_strength`, transition dipoles in `transition_dipole_au` and
@@ -608,8 +628,10 @@ in eV/Bohr^2 to the root, spin, energy, and gradient fields.
 State-specific CIS/UCIS derivatives require each requested root to be isolated
 from all other roots by at least 0.0001 eV. Near-degenerate spectra remain
 available, but derivative APIs return a linear-algebra error rather than a
-basis-dependent state derivative. Open-shell diatomic state derivatives are
-also rejected as non-unique without a state-averaged or diabatic definition.
+basis-dependent state derivative. Open-shell diatomic UCIS state derivatives
+are also rejected as non-unique without a state-averaged or diabatic
+definition; the ground UHF gradient and Hessian of an open-shell diatomic are
+available for every method (the Hessian of the UHF solution reached).
 
 ## Error type
 

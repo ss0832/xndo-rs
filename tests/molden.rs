@@ -34,6 +34,7 @@ struct Parsed {
     coefficients: Vec<Vec<f64>>,
     occupations: Vec<f64>,
     spins: Vec<String>,
+    energies: Vec<f64>,
     spherical_d: bool,
 }
 
@@ -44,6 +45,7 @@ fn parse(text: &str) -> Parsed {
     let mut coefficients: Vec<Vec<f64>> = Vec::new();
     let mut occupations = Vec::new();
     let mut spins = Vec::new();
+    let mut energies = Vec::new();
     let mut spherical_d = false;
 
     let mut section = String::new();
@@ -135,8 +137,8 @@ fn parse(text: &str) -> Parsed {
                     occupations.push(rest.trim().parse().unwrap());
                 } else if let Some(rest) = line.strip_prefix("Spin=") {
                     spins.push(rest.trim().to_string());
-                } else if line.starts_with("Ene=") {
-                    // energies are not needed by these checks
+                } else if let Some(rest) = line.strip_prefix("Ene=") {
+                    energies.push(rest.trim().parse().unwrap());
                 } else {
                     let f: Vec<&str> = line.split_whitespace().collect();
                     coefficients
@@ -154,6 +156,7 @@ fn parse(text: &str) -> Parsed {
         coefficients,
         occupations,
         spins,
+        energies,
         spherical_d,
     }
 }
@@ -226,8 +229,14 @@ fn write(xyz: &str, method: Method, mode: MoldenCoefficients) -> (String, Molecu
     (text, molecule)
 }
 
-const CASES: [(&str, &str, Method); 5] = [
+/// Ti(=O)Cl2: a ZINDO/S transition metal, whose d shell is a two-term
+/// Slater contraction.
+const TIOCL2: &str =
+    "4\nTiOCl2\nTi 0.02 -0.03 0.05\nO 0.04 0.01 1.66\nCl 1.95 0.10 -0.82\nCl -1.93 0.21 -0.79\n";
+
+const CASES: [(&str, &str, Method); 6] = [
     ("water", WATER, Method::Mndo),
+    ("tiocl2", TIOCL2, Method::ZindoS),
     ("water", WATER, Method::Mindo3),
     ("formaldehyde", FORMALDEHYDE, Method::ZindoS),
     ("water", WATER, Method::Cndo2),
@@ -514,4 +523,48 @@ fn the_sto_expansion_stays_close_to_the_slater_orbital_it_replaces() {
         "the Gaussian expansion differs from the Slater overlap by {worst:.3e}, \
          which is far beyond the STO-6G fit's own residual: the shell mapping is wrong"
     );
+}
+
+/// Phase 5: every contracted shell in the file is normalized over the
+/// Gaussians written, so a reader that renormalizes each contraction (the
+/// usual convention) sees the same functions. The ZINDO/S two-term d
+/// contraction was 5.8e-5 off; the fourth-row STO-6G 4s and 4p rows were off
+/// by 10 and 5 percent (phase 4).
+#[test]
+fn every_contracted_shell_in_the_file_is_normalized() {
+    const HBR: &str = "2\nHBr\nBr 0 0 0\nH 0 0 1.41\n";
+    let mut cases: Vec<(&str, &str, Method)> = CASES.to_vec();
+    cases.push(("hbr", HBR, Method::Mndo));
+    for (name, xyz, method) in cases {
+        let (text, _) = write(xyz, method, MoldenCoefficients::default());
+        let s = molden_order_overlap(&parse(&text).shells);
+        for (i, row) in s.iter().enumerate() {
+            assert!(
+                (row[i] - 1.0).abs() < 1.0e-8,
+                "{name}/{method}: function {i} has self-overlap {}",
+                row[i]
+            );
+        }
+    }
+}
+
+/// Phase 5: `Ene=` is in Hartree, as the format defines it; it was written
+/// in eV, 27.2 times too large to every reader.
+#[test]
+fn orbital_energies_are_written_in_hartree() {
+    for (name, xyz, method) in CASES {
+        let (text, molecule) = write(xyz, method, MoldenCoefficients::default());
+        let parsed = parse(&text);
+        let want = run_method(&molecule, method, &NddoOptions::default())
+            .unwrap()
+            .orbitals()
+            .alpha_ev;
+        for (k, (got, ev)) in parsed.energies.iter().zip(&want).enumerate() {
+            let hartree = ev / xndo_rs::constants::HARTREE_TO_EV;
+            assert!(
+                (got - hartree).abs() < 1.0e-8,
+                "{name}/{method}: orbital {k} Ene= {got}, want {hartree} Hartree"
+            );
+        }
+    }
 }

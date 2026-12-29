@@ -1,4 +1,4 @@
-# PROVENANCE: values are what OpenMOPAC printed; geometries are what was sent to it.
+# PROVENANCE: values are what MolDS printed; geometries are what was sent to it.
 # oracle_program	MolDS
 # oracle_version	0.3.1
 # oracle_keywords	indo rms_density=1e-9 (locally built MolDS 0.3.1)

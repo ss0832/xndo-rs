@@ -249,6 +249,16 @@ pub struct Worst {
 impl Worst {
     pub fn observe(&mut self, deviation: f64, label: impl Into<String>) {
         self.compared += 1;
+        // A non-finite deviation is the worst possible and must stay worst:
+        // `NaN > x` is false, so without this a NaN after the first comparison
+        // was never recorded and every `value <= floor` check still passed.
+        if !deviation.is_finite() {
+            if self.value.is_finite() {
+                self.value = f64::INFINITY;
+                self.label = label.into();
+            }
+            return;
+        }
         if deviation > self.value || self.label.is_empty() {
             self.value = deviation;
             self.label = label.into();

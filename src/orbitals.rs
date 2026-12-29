@@ -12,8 +12,8 @@
 //! **What "the HOMO" means for an unrestricted reference.** Alpha and beta
 //! eigenvalues come from two *different* Fock operators, so they are not levels
 //! of one orbital diagram and pairing them into a single diagram is a fiction.
-//! What is well defined is the set of occupied spin orbitals, so [`Self::homo_ev`]
-//! returns the highest occupied over both channels and [`Self::lumo_ev`] the
+//! What is well defined is the set of occupied spin orbitals, so [`OrbitalEnergies::homo_ev`]
+//! returns the highest occupied over both channels and [`OrbitalEnergies::lumo_ev`] the
 //! lowest unoccupied over both. For a doublet radical the beta LUMO is the
 //! partner of the singly occupied orbital and normally lies *below* the alpha
 //! LUMO, which is why taking the alpha channel alone (what this crate did before

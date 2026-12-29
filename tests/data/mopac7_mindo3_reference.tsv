@@ -1,4 +1,4 @@
-# PROVENANCE: values are what OpenMOPAC printed; geometries are what was sent to it.
+# PROVENANCE: values are what MOPAC7 printed; geometries are what was sent to it.
 # oracle_program	MOPAC7
 # oracle_version	1.15
 # oracle_keywords	MINDO3 1SCF PRECISE (plus UHF <multiplicity> / CHARGE=q as needed)

@@ -98,6 +98,10 @@ struct Tolerances {
     total_ev: f64,
     /// Core-core repulsion, eV.
     core_ev: f64,
+    /// Two CIS roots closer than this, in eV, form one manifold: their
+    /// oscillator strengths are compared as a sum and their state dipoles are
+    /// not compared one by one, because the split between them is arbitrary.
+    degeneracy_ev: f64,
 }
 
 /// Whether a suite's agreement is enforced, or is a measured open defect.
@@ -175,6 +179,18 @@ struct Suite {
     requires_open_shell: bool,
 }
 
+/// State-dipole tolerance of the transition-metal CIS suite, set from the
+/// measurement: worst 1.8e-4 D (4e-5 relative) on Co(CO)3NO, whose
+/// symmetry-broken ground state MOPAC reproduces to 2e-5 eV in its orbitals
+/// rather than the 1e-5 of the printed precision; every other molecule agrees
+/// to 6e-5 D.
+const TM_STATE_DIPOLE_TOL: f64 = 3.0e-4;
+
+/// Degeneracy threshold of a CIS manifold. MOPAC prints seven or eight
+/// significant figures, so a true degeneracy agrees far more closely than this
+/// and an accidental near-degeneracy that does not is worth catching.
+const DEFAULT_DEGENERACY_EV: f64 = 1.0e-5;
+
 const SUITES: &[Suite] = &[
     Suite {
         label: "MNDO",
@@ -210,6 +226,7 @@ const SUITES: &[Suite] = &[
             oscillator: 0.0,
             total_ev: 0.0,
             core_ev: 0.0,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         min_elements: 10,
@@ -256,6 +273,7 @@ const SUITES: &[Suite] = &[
             oscillator: 0.0,
             total_ev: 0.0,
             core_ev: 0.0,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         min_elements: 10,
@@ -277,20 +295,27 @@ const SUITES: &[Suite] = &[
         // Worst observed over all 41 molecules:
         //   orbital spectrum 2.434e-5 eV (benzene, deepest orbital)
         //   atomic charge    8.354e-7 e  (ccl4)
+        //   dipole component 1.902e-6 D  (o3)
         //
         // The orbital floor is set by MOPAC's printing: the INDO eigenvalue
         // block carries five decimals, so 2.4e-5 eV is about five units in the
         // last digit on a -32 eV orbital.
-        checks: &[Check::OrbitalSpectrum, Check::Charges],
+        //
+        // The dipole is MOPAC's ground-state one, from the general
+        // `dipole.F90` with the CODATA conversion; until v1.0.0 it went
+        // unchecked here and carried the INDO module's 4.80294 instead, a
+        // 5.5e-5 relative offset (5.5e-4 D on NaCl).
+        checks: &[Check::OrbitalSpectrum, Check::Charges, Check::Dipole],
         tol: Tolerances {
             hof_kcal: 0.0,
             charge_e: 5.0e-5,
             orbital_ev: 1.0e-4,
-            dipole_debye: 0.0,
+            dipole_debye: 5.0e-5,
             excitation_ev: 0.0,
             oscillator: 0.0,
             total_ev: 0.0,
             core_ev: 0.0,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         min_elements: 10,
@@ -332,9 +357,79 @@ const SUITES: &[Suite] = &[
             oscillator: 2.0e-5,
             total_ev: 0.0,
             core_ev: 0.0,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         min_elements: 10,
+        requires_ions: true,
+        coverage: Coverage::Complete,
+        requires_open_shell: false,
+    },
+    Suite {
+        label: "ZINDO/S transition metals",
+        method: Method::ZindoS,
+        file: "mopac_zindo_tm_reference.tsv",
+        oracle_program: "OpenMOPAC",
+        oracle_version: "23.2.5",
+        // The 9-AO branch: Ca, Sc-Cu, Y-Rh, Ag, Au, closed shells, several of
+        // them turned off-axis because the reference model is not rotationally
+        // invariant (ORACLE_NOTES item 27). As for the s/p suite, only the
+        // orbital spectrum and the charges are compared: MOPAC's AUX dipole for
+        // INDO is its generic NDDO dipole read in the wrong d order, so the INDO
+        // dipole is checked through the CIS state dipoles instead.
+        //
+        // Worst observed over 26 molecules: orbital spectrum 2.2e-5 eV and
+        // atomic charge 2.7e-6 e, both on co(co)3no, the one molecule whose
+        // ground state breaks the symmetry of the start (ORACLE_NOTES item 28).
+        checks: &[Check::OrbitalSpectrum, Check::Charges],
+        tol: Tolerances {
+            hof_kcal: 0.0,
+            charge_e: 5.0e-5,
+            orbital_ev: 1.0e-4,
+            dipole_debye: 0.0,
+            excitation_ev: 0.0,
+            oscillator: 0.0,
+            total_ev: 0.0,
+            core_ev: 0.0,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
+        },
+        status: Status::Enforced,
+        min_elements: 19,
+        requires_ions: true,
+        coverage: Coverage::Complete,
+        requires_open_shell: false,
+    },
+    Suite {
+        label: "ZINDO/S transition-metal CIS",
+        method: Method::ZindoS,
+        file: "mopac_zindo_tm_cis_reference.tsv",
+        oracle_program: "OpenMOPAC",
+        oracle_version: "23.2.5",
+        // d-d, LMCT and MLCT roots of the same 26 molecules, each in the
+        // largest window MOPAC diagonalises without screening. The state
+        // dipoles exercise the INDO one-centre p-d dipole integrals.
+        //
+        // Worst observed over 26 molecules / 208 roots:
+        //   excitation energy   3.6e-5 eV (co(co)3no root 5)
+        //   oscillator strength 2.1e-6    (aucl roots 6-7, a degenerate pair)
+        //   state dipole        1.8e-4 D  (co(co)3no root 6)
+        checks: &[Check::ExcitedStates],
+        tol: Tolerances {
+            hof_kcal: 0.0,
+            charge_e: 0.0,
+            orbital_ev: 0.0,
+            dipole_debye: TM_STATE_DIPOLE_TOL,
+            excitation_ev: 1.0e-4,
+            oscillator: 2.0e-5,
+            total_ev: 0.0,
+            core_ev: 0.0,
+            // A turned molecule's degenerate roots are split by up to ~1e-4 eV,
+            // because the reference model is not rotationally invariant; at
+            // that split the components still mix freely between programs.
+            degeneracy_ev: 2.0e-4,
+        },
+        status: Status::Enforced,
+        min_elements: 19,
         requires_ions: true,
         coverage: Coverage::Complete,
         requires_open_shell: false,
@@ -380,6 +475,7 @@ const SUITES: &[Suite] = &[
             oscillator: 0.0,
             total_ev: 1.0e-3,
             core_ev: 1.0e-3,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         // MolDS ships parameters for H, Li, C, N, O and S, and this set covers
@@ -417,6 +513,7 @@ const SUITES: &[Suite] = &[
             oscillator: 0.0,
             total_ev: 1.0e-3,
             core_ev: 1.0e-3,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         // `third_party/molds/NOTICE` records that MolDS's sulfur row is not a
@@ -478,6 +575,7 @@ const SUITES: &[Suite] = &[
             oscillator: 0.0,
             total_ev: 5.0e-5,
             core_ev: 5.0e-5,
+            degeneracy_ev: DEFAULT_DEGENERACY_EV,
         },
         status: Status::Enforced,
         // All ten elements MINDO/3 was parameterised for: H, B, C, N, O, F, Si,
@@ -587,11 +685,7 @@ struct SuiteOutcome {
 /// trace of a quadratic form over the block), and the permanent dipole only for
 /// roots that are alone at their energy.
 fn compare_excited_states(suite: &Suite, row: &Row, out: &mut SuiteOutcome) -> Result<(), String> {
-    /// Two roots count as degenerate below this gap. MOPAC prints seven or eight
-    /// significant figures, so a true degeneracy agrees far more closely than
-    /// this and an accidental near-degeneracy that does not is worth catching.
-    const DEGENERACY_EV: f64 = 1.0e-5;
-
+    let degeneracy_ev = suite.tol.degeneracy_ev;
     let energies = row.list("excitation_energies_ev");
     let strengths = row.list("oscillator_strengths");
     let dipoles = row.list("state_dipoles_debye");
@@ -609,7 +703,9 @@ fn compare_excited_states(suite: &Suite, row: &Row, out: &mut SuiteOutcome) -> R
     let options = ZindoOptions {
         charge: row.charge,
         multiplicity: row.multiplicity,
-        n_states: energies.len(),
+        // One root beyond the reference's last, to see whether its last
+        // manifold is complete (below).
+        n_states: energies.len() + 1,
         active_occupied: Some(occ as usize),
         active_virtual: Some(vir as usize),
         ..ZindoOptions::default()
@@ -629,7 +725,7 @@ fn compare_excited_states(suite: &Suite, row: &Row, out: &mut SuiteOutcome) -> R
     let mut start = 0;
     for index in 1..=energies.len() {
         let ends = index == energies.len()
-            || (energies[index] - energies[index - 1]).abs() > DEGENERACY_EV;
+            || (energies[index] - energies[index - 1]).abs() > degeneracy_ev;
         if ends {
             manifolds.push((start, index));
             start = index;
@@ -645,7 +741,19 @@ fn compare_excited_states(suite: &Suite, row: &Row, out: &mut SuiteOutcome) -> R
         out.independent_points += 1;
     }
 
+    // The reference keeps a fixed number of roots, so its last manifold can be
+    // cut in two by that count: a doubly degenerate pair whose second member
+    // is the first root not kept. Its oscillator-strength sum and its "single"
+    // state dipole are then not invariants, and are not compared.
+    let last_manifold_cut = spectrum.states.len() > energies.len()
+        && (spectrum.states[energies.len()].energy_ev
+            - spectrum.states[energies.len() - 1].energy_ev)
+            .abs()
+            <= degeneracy_ev;
     for &(lo, hi) in &manifolds {
+        if hi == energies.len() && last_manifold_cut {
+            continue;
+        }
         let degenerate = hi - lo > 1;
         let label = if degenerate {
             format!("roots[{}..{}] sum f", lo + 1, hi)
@@ -727,7 +835,7 @@ fn run_suite(suite: &Suite, reference: &ReferenceFile) -> SuiteOutcome {
                 charges: z.charges.clone(),
                 mo_energies_ev: z.mo_energies_ev.clone(),
                 n_occ: z.n_occ,
-                dipole_debye: [f64::NAN; 3],
+                dipole_debye: z.dipole_debye,
                 total_ev: z.total_ev,
                 core_ev: z.core_ev,
             },
@@ -842,10 +950,7 @@ fn run_suite(suite: &Suite, reference: &ReferenceFile) -> SuiteOutcome {
                 }
                 Check::DipoleMagnitude => {
                     let got = scf.dipole_debye;
-                    if let (Some(want), true) = (
-                        row.scalar("dipole_magnitude_debye"),
-                        got.iter().all(|c| c.is_finite()),
-                    ) {
+                    if let Some(want) = row.scalar("dipole_magnitude_debye") {
                         let magnitude =
                             (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
                         note(
@@ -869,9 +974,8 @@ fn run_suite(suite: &Suite, reference: &ReferenceFile) -> SuiteOutcome {
                     let got = scf.dipole_debye;
                     for (axis, (w, g)) in want.iter().zip(got).enumerate() {
                         let Some(w) = w else { continue };
-                        if !g.is_finite() {
-                            continue;
-                        }
+                        // A non-finite dipole is recorded, not skipped: the
+                        // worst-deviation tracker keeps NaN, so the suite fails.
                         note(
                             &mut out.dipole,
                             (g - w).abs(),
@@ -968,6 +1072,18 @@ fn agreement_is_tight_where_it_holds() {
             eprintln!("  NOT ENFORCED - open defect: {what}");
             continue;
         }
+
+        // A molecule the crate failed on is not a comparison that passed. It
+        // used to be dropped from the suite with only a log line, so a
+        // regression that broke most of a suite still passed as long as twelve
+        // molecules survived.
+        assert!(
+            out.skipped.is_empty(),
+            "{}: xndo-rs failed on {} reference molecule(s): {}",
+            suite.label,
+            out.skipped.len(),
+            out.skipped.join(", ")
+        );
 
         assert!(
             out.hof.value <= suite.tol.hof_kcal,
@@ -1221,6 +1337,8 @@ fn sha256_hex(data: &[u8]) -> String {
         message.push(0);
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
+    // `as_chunks` would need Rust 1.88; keep the crate buildable on older toolchains.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     for chunk in message.chunks_exact(64) {
         let mut w = [0u32; 64];
         for (i, word) in chunk.chunks_exact(4).enumerate() {
@@ -1305,4 +1423,15 @@ fn every_parameterised_element_has_an_oracle_reference() {
             );
         }
     }
+}
+
+/// F12: a NaN deviation after the first comparison must fail the floor check.
+#[test]
+fn worst_deviation_keeps_a_later_nan() {
+    let mut worst = oracle_common::Worst::default();
+    worst.observe(1.0e-7, "first");
+    worst.observe(f64::NAN, "second");
+    worst.observe(2.0e-7, "third");
+    assert!(worst.value.is_infinite(), "NaN was not recorded: {worst:?}");
+    assert_eq!(worst.label, "second");
 }

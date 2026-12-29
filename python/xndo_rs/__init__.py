@@ -28,4 +28,4 @@ __all__ = [
     "available_methods", "api_methods", "parameter_datasets", "parameter_dataset",
     "third_party_licenses",
 ]
-__version__ = "0.3.0"
+__version__ = "1.0.0"

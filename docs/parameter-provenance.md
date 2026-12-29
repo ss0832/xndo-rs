@@ -24,9 +24,9 @@ MolDS provides CNDO/2 for H, Li, C, N, O, and S. Its ground-state INDO path is
 enabled only for H, Li, C, N, and O because the sulfur row is not treated as a
 complete INDO one-center set.
 
-OpenMOPAC's ZINDO/S table contains transition-metal entries, but 0.3.0 still gates
-the irregular 9-AO d-shell path because its additional Hamiltonian machinery
-is not implemented. A table row alone is not considered implementation
-evidence.
+OpenMOPAC's ZINDO/S table contains transition-metal entries (Ca, Sc-Cu, Y-Rh,
+Ag, Au). They are used by the 9-AO branch, which implements OpenMOPAC's
+transition-metal INDO/S Hamiltonian and is checked against it molecule by
+molecule (`tests/data/ORACLE_NOTES.md` item 27).
 
 See `parameter-search.md` for the methods whose parameters remain absent.

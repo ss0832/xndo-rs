@@ -18,6 +18,10 @@ use xndo_rs::{
 };
 
 #[derive(Clone, Copy)]
+/// Tolerances are uniform: at least five times the worst error measured over
+/// the whole matrix for 1.0.0 (gradient 4.0e-6 eV/Bohr, Hessian 3.0e-5
+/// eV/Bohr^2, both H2CO), and well below any real defect. The 0.3.0 values
+/// were up to a thousand times looser than the agreement they guarded.
 struct Case {
     label: &'static str,
     method: Method,
@@ -142,56 +146,41 @@ const CASES: &[Case] = &[
         method: Method::Mndo,
         xyz: "3\nwater\nO 0.000000 0.000000 0.000000\nH 0.958400 0.000000 0.000000\nH -0.240000 0.927800 0.000000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 2.0e-4, grad_rms_tol: 8.0e-5,
-        hess_max_tol: 2.0e-3, hess_rms_tol: 6.0e-4,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO/RHF/NH3",
         method: Method::Mndo,
         xyz: "4\nammonia\nN 0.000000 0.000000 0.120000\nH 0.940000 0.000000 -0.280000\nH -0.470000 0.814000 -0.280000\nH -0.470000 -0.814000 -0.280000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 3.0e-4, grad_rms_tol: 1.0e-4,
-        hess_max_tol: 3.0e-3, hess_rms_tol: 8.0e-4,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO/RHF/H2CO",
         method: Method::Mndo,
         xyz: "4\nformaldehyde\nC 0.000000 0.000000 0.000000\nO 1.205000 0.040000 0.030000\nH -0.610000 0.920000 -0.040000\nH -0.570000 -0.950000 0.070000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 4.0e-4, grad_rms_tol: 1.5e-4,
-        hess_max_tol: 4.0e-3, hess_rms_tol: 1.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO/UHF/CH3",
         method: Method::Mndo,
         xyz: "4\nmethyl radical\nC 0.000000 0.000000 0.050000\nH 1.070000 0.000000 -0.020000\nH -0.535000 0.927000 0.010000\nH -0.515000 -0.942000 -0.040000\n",
         charge: 0.0, multiplicity: 2, reference: Reference::Uhf,
-        grad_max_tol: 8.0e-4, grad_rms_tol: 3.0e-4,
-        hess_max_tol: 5.0e-3, hess_rms_tol: 1.5e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO/UHF/OH",
         method: Method::Mndo,
         xyz: "2\nhydroxyl radical\nO 0.000000 0.000000 0.000000\nH 0.965000 0.070000 -0.030000\n",
         charge: 0.0, multiplicity: 2, reference: Reference::Uhf,
-        grad_max_tol: 8.0e-4, grad_rms_tol: 3.0e-4,
-        hess_max_tol: 5.0e-3, hess_rms_tol: 1.5e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
-    // MNDO itself also contains explicit 9-AO d-shell parameterizations for
-    // transition metals. Cheap off-axis M-H release cases exercise a broad,
-    // SCF-stable representative set rather than only main-group s/p molecules.
-    // Charges are chosen only to give an even
-    // valence-electron count for the RHF derivative gate; these are numerical
-    // derivative regressions, not claims about preferred chemical states.
-    Case { label: "MNDO/RHF/ScH", method: Method::Mndo, xyz: "2\nScH derivative gate\nSc 0.020 -0.030 0.010\nH 1.420 0.610 -0.430\n", charge: 0.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 3.0e-3, grad_rms_tol: 1.2e-3, hess_max_tol: 3.0e-2, hess_rms_tol: 1.0e-2 },
-    Case { label: "MNDO/RHF/TiH+", method: Method::Mndo, xyz: "2\nTiH+ derivative gate\nTi 0.020 -0.030 0.010\nH 1.430 0.620 -0.420\n", charge: 1.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 3.0e-3, grad_rms_tol: 1.2e-3, hess_max_tol: 3.0e-2, hess_rms_tol: 1.0e-2 },
-    Case { label: "MNDO/RHF/FeH-", method: Method::Mndo, xyz: "2\nFeH- derivative gate\nFe 0.020 -0.030 0.010\nH 1.620 0.170 0.110\n", charge: -1.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 3.0e-3, grad_rms_tol: 1.2e-3, hess_max_tol: 3.0e-2, hess_rms_tol: 1.0e-2 },
-    Case { label: "MNDO/RHF/CoH", method: Method::Mndo, xyz: "2\nCoH derivative gate\nCo 0.020 -0.030 0.010\nH 1.470 0.660 -0.380\n", charge: 0.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 3.0e-3, grad_rms_tol: 1.2e-3, hess_max_tol: 3.0e-2, hess_rms_tol: 1.0e-2 },
-    Case { label: "MNDO/RHF/CuH", method: Method::Mndo, xyz: "2\nCuH derivative gate\nCu 0.020 -0.030 0.010\nH 1.490 0.680 -0.360\n", charge: 0.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 3.0e-3, grad_rms_tol: 1.2e-3, hess_max_tol: 3.0e-2, hess_rms_tol: 1.0e-2 },
-    Case { label: "MNDO/RHF/ZrH+", method: Method::Mndo, xyz: "2\nZrH+ derivative gate\nZr 0.020 -0.030 0.010\nH 1.570 0.700 -0.350\n", charge: 1.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 4.0e-3, grad_rms_tol: 1.5e-3, hess_max_tol: 4.0e-2, hess_rms_tol: 1.3e-2 },
-    Case { label: "MNDO/RHF/MoH3+", method: Method::Mndo, xyz: "2\nMoH3+ derivative gate\nMo 0.020 -0.030 0.010\nH 1.580 0.710 -0.340\n", charge: 3.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 4.0e-3, grad_rms_tol: 1.5e-3, hess_max_tol: 4.0e-2, hess_rms_tol: 1.3e-2 },
-    Case { label: "MNDO/RHF/AgH", method: Method::Mndo, xyz: "2\nAgH derivative gate\nAg 0.020 -0.030 0.010\nH 1.600 0.730 -0.320\n", charge: 0.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 4.0e-3, grad_rms_tol: 1.5e-3, hess_max_tol: 4.0e-2, hess_rms_tol: 1.3e-2 },
-    Case { label: "MNDO/RHF/PtH+", method: Method::Mndo, xyz: "2\nPtH+ derivative gate\nPt 0.020 -0.030 0.010\nH 1.610 0.740 -0.310\n", charge: 1.0, multiplicity: 1, reference: Reference::Rhf, grad_max_tol: 4.0e-3, grad_rms_tol: 1.5e-3, hess_max_tol: 4.0e-2, hess_rms_tol: 1.3e-2 },
     // Closed-shell MNDO/d cases deliberately cover every element in the
     // built-in MNDO/d table that carries an explicit d exponent: Al, Si, P,
     // S, Cl, Br and I.  This guards against validating only one convenient
@@ -202,56 +191,56 @@ const CASES: &[Case] = &[
         method: Method::MndoD,
         xyz: "4\naluminum trihydride\nAl 0.020000 -0.030000 0.010000\nH 1.550000 0.120000 0.080000\nH -0.850000 1.310000 -0.090000\nH -0.760000 -1.360000 0.140000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 1.5e-3, grad_rms_tol: 6.0e-4,
-        hess_max_tol: 1.0e-2, hess_rms_tol: 3.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/SiH4",
         method: Method::MndoD,
         xyz: "5\nsilane\nSi 0.030000 -0.020000 0.010000\nH 0.850000 0.870000 0.820000\nH -0.870000 -0.820000 0.890000\nH -0.810000 0.900000 -0.850000\nH 0.890000 -0.850000 -0.830000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 8.0e-4, grad_rms_tol: 3.0e-4,
-        hess_max_tol: 5.0e-3, hess_rms_tol: 1.5e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/PH3",
         method: Method::MndoD,
         xyz: "4\nphosphine\nP 0.020000 -0.010000 0.180000\nH 1.390000 0.100000 -0.360000\nH -0.770000 1.160000 -0.310000\nH -0.680000 -1.250000 -0.410000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 1.5e-3, grad_rms_tol: 6.0e-4,
-        hess_max_tol: 1.0e-2, hess_rms_tol: 3.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/H2S",
         method: Method::MndoD,
         xyz: "3\nhydrogen sulfide\nS 0.010000 -0.020000 0.030000\nH 1.330000 0.130000 -0.060000\nH -0.390000 1.270000 0.160000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 1.0e-3, grad_rms_tol: 4.0e-4,
-        hess_max_tol: 7.0e-3, hess_rms_tol: 2.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/HCl",
         method: Method::MndoD,
         xyz: "2\nhydrogen chloride off-axis\nH -0.210000 0.080000 -0.100000\nCl 1.080000 0.470000 0.380000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 1.5e-3, grad_rms_tol: 6.0e-4,
-        hess_max_tol: 1.0e-2, hess_rms_tol: 3.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/HBr",
         method: Method::MndoD,
         xyz: "2\nhydrogen bromide off-axis\nH -0.180000 0.090000 -0.070000\nBr 1.190000 0.510000 0.420000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 2.0e-3, grad_rms_tol: 8.0e-4,
-        hess_max_tol: 1.2e-2, hess_rms_tol: 4.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     Case {
         label: "MNDO-d/RHF/HI",
         method: Method::MndoD,
         xyz: "2\nhydrogen iodide off-axis\nH -0.160000 0.110000 -0.060000\nI 1.330000 0.570000 0.460000\n",
         charge: 0.0, multiplicity: 1, reference: Reference::Rhf,
-        grad_max_tol: 2.5e-3, grad_rms_tol: 1.0e-3,
-        hess_max_tol: 1.5e-2, hess_rms_tol: 5.0e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
     // This uses the MNDO/d parameter set without a d-bearing atom and complements
     // the separate SH test of the analytic open-shell spd/UCPHF path.
@@ -260,33 +249,22 @@ const CASES: &[Case] = &[
         method: Method::MndoD,
         xyz: "4\nmethyl radical\nC 0.000000 0.000000 0.050000\nH 1.070000 0.000000 -0.020000\nH -0.535000 0.927000 0.010000\nH -0.515000 -0.942000 -0.040000\n",
         charge: 0.0, multiplicity: 2, reference: Reference::Uhf,
-        grad_max_tol: 8.0e-4, grad_rms_tol: 3.0e-4,
-        hess_max_tol: 5.0e-3, hess_rms_tol: 1.5e-3,
+        grad_max_tol: 2.0e-5, grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4, hess_rms_tol: 5.0e-5,
     },
 ];
 
 #[test]
-fn mndo_release_matrix_covers_the_declared_representative_d_elements() {
-    use std::collections::BTreeSet;
-
+fn mndo_carries_no_d_element() {
+    // The transition metals whose rows OpenMOPAC refuses under MNDO are not
+    // loaded (ORACLE_NOTES item 16), so the MNDO set has no d-bearing element
+    // and its derivative gate is the s/p cases above.
     let params = NddoParameters::for_method(Method::Mndo).unwrap();
-    let expected: BTreeSet<u8> = [21, 22, 26, 27, 29, 40, 42, 47, 78].into_iter().collect();
-    let mut covered = BTreeSet::new();
-    for &case in CASES
-        .iter()
-        .filter(|c| c.method == Method::Mndo && c.reference == Reference::Rhf)
-    {
-        let mol = molecule(case);
-        for atom in &mol.atoms {
-            if atom.z <= 97 && params.element(atom.z).unwrap().has_d() {
-                covered.insert(atom.z);
-            }
+    for z in 1u8..=97 {
+        if let Ok(element) = params.element(z) {
+            assert!(!element.has_d(), "Z={z} carries d orbitals under MNDO");
         }
     }
-    assert_eq!(
-        covered, expected,
-        "MNDO FD release matrix must cover the declared representative d-element set"
-    );
 }
 
 #[test]
@@ -343,10 +321,10 @@ fn mndod_open_shell_d_analytic_hessian_matches_gradient_differences() {
         charge: 0.0,
         multiplicity: 2,
         reference: Reference::Uhf,
-        grad_max_tol: 1.5e-3,
-        grad_rms_tol: 6.0e-4,
-        hess_max_tol: 1.0e-4,
-        hess_rms_tol: 4.0e-5,
+        grad_max_tol: 2.0e-5,
+        grad_rms_tol: 1.0e-5,
+        hess_max_tol: 2.0e-4,
+        hess_rms_tol: 5.0e-5,
     };
     validate_case(case);
 }

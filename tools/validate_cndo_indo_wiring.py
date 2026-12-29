@@ -52,7 +52,7 @@ raw = text("src/data/molds_cndo2_indo_parameters.csv")
 rows = list(csv.DictReader([ln for ln in raw.splitlines() if ln and not ln.startswith("#")]))
 assert [int(row["z"]) for row in rows] == [1, 3, 6, 7, 8, 16]
 assert "if matches!(z, 1 | 3 | 6 | 7 | 8)" in engine
-assert "MolDS-compatible INDO in xndo-rs 0.2.4 is enabled for H/Li/C/N/O" in engine
+assert "MolDS-compatible INDO is enabled for H/Li/C/N/O" in engine
 
 # An independent published H2 numeric oracle is frozen as an executable test.
 assert "h2_matches_published_cndo2_indo_oracle" in engine

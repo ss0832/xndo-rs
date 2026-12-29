@@ -120,8 +120,10 @@ def test_oh_radical_is_retained_with_explicit_degenerate_derivative_boundary():
     assert len(gradient["gradient_hartree_per_bohr"]) == 2
     assert spectrum["state_type"] == "unrestricted"
     assert len(spectrum["states"]) == 1
-    with pytest.raises(ValueError, match="not unique"):
-        xndo_rs.hessian(numbers, positions, method="zindo/s", **kwargs)
+    # The ground UHF Hessian is computed since v1.0.0; the state-specific
+    # UCIS derivatives stay refused.
+    h = xndo_rs.hessian(numbers, positions, method="zindo/s", **kwargs)
+    assert len(h["hessian_hartree_per_bohr2"]) == 6
     with pytest.raises(ValueError, match="not unique"):
         xndo_rs.excited_state_gradients(numbers, positions, n_states=1, **kwargs)
     with pytest.raises(ValueError, match="not unique"):

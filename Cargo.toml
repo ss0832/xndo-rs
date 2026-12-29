@@ -1,6 +1,6 @@
 [package]
 name = "xndo-rs"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["xndo-rs contributors"]
@@ -67,3 +67,7 @@ pyo3 = { version = "0.23.5", optional = true, features = ["extension-module", "a
 [features]
 default = []
 python = ["pyo3"]
+
+[lints.rust]
+# `cargo kani` sets cfg(kani) for the bounded proofs in src/.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

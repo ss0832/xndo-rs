@@ -59,7 +59,7 @@ use crate::mindo3::element as mindo3_element;
 use crate::orbitals::OrbitalEnergies;
 use crate::params::NddoParameters;
 use crate::scf::NddoOptions;
-use crate::sto::slater_to_gauss;
+use crate::sto::{slater_to_gauss, PrimitiveGaussian};
 use crate::system::{z_to_symbol, Molecule};
 use crate::xndo::{run_method, CalculationResult};
 use crate::zindo::ZindoParameters;
@@ -96,7 +96,60 @@ struct AtomShells {
     position: Vec3,
     /// `(l, n, zeta)`, in the order the engine's AO block uses.
     shells: Vec<(usize, u8, f64)>,
+    /// A contracted d shell, `(zeta, weight)` per Slater function, when the
+    /// method uses one (ZINDO/S); the d entry of `shells` then carries the
+    /// first exponent only for the validity check.
+    d_contraction: Option<Vec<(f64, f64)>>,
+    /// Offsets into the engine's d block in Molden's `[5D]` order.
+    d_order: [usize; 5],
+    /// For each engine d AO, its offset in the Gaussian (`gto`) d block, which
+    /// is ordered `x2-y2, xz, z2, yz, xy`.
+    d_engine_to_gto: [usize; 5],
 }
+
+/// Engine AO index -> Gaussian-basis AO index, the two being equal except
+/// inside a ZINDO/S d block.
+fn engine_to_gto(atoms: &[AtomShells]) -> Vec<usize> {
+    let mut map = Vec::new();
+    let mut start = 0usize;
+    for atom in atoms {
+        for &(l, _, _) in &atom.shells {
+            let offset = engine_offset(atom, l);
+            if l == 2 {
+                map.extend(atom.d_engine_to_gto.iter().map(|&k| start + offset + k));
+            } else {
+                map.extend((0..(2 * l + 1)).map(|k| start + offset + k));
+            }
+        }
+        start += atom
+            .shells
+            .iter()
+            .map(|&(l, _, _)| 2 * l + 1)
+            .sum::<usize>();
+    }
+    map
+}
+
+/// The Gaussian overlap matrix in the engine's AO order.
+fn engine_order_overlap(atoms: &[AtomShells], shells: &[Shell]) -> Matrix {
+    let gto = spherical_overlap_matrix(shells);
+    let map = engine_to_gto(atoms);
+    let n = gto.rows;
+    let mut out = Matrix::zeros(n, n);
+    for (i, &gi) in map.iter().enumerate() {
+        for (j, &gj) in map.iter().enumerate() {
+            out[(i, j)] = gto[(gi, gj)];
+        }
+    }
+    out
+}
+
+/// ZINDO/S stores d AOs in OpenMOPAC's INDO order `d(z2), d(x2-y2), d(xy),
+/// d(xz), d(yz)`, each the standard positive-phase real function, so Molden's
+/// `z2, xz, yz, x2-y2, xy` is again a pure permutation.
+const ZINDO_MOLDEN_D_ORDER: [usize; 5] = [0, 3, 4, 1, 2];
+/// ZINDO/S engine d AO -> `gto` d offset (`x2-y2, xz, z2, yz, xy`).
+const ZINDO_D_TO_GTO: [usize; 5] = [2, 0, 4, 1, 3];
 
 /// Molden's `[5D]` ordering: `D 0, D+1, D-1, D+2, D-2`, given as offsets into
 /// the engine's d block.
@@ -122,6 +175,9 @@ fn atom_shells(z: u8, position: Vec3, method: Method, nddo: &NddoParameters) -> 
             symbol(z),
         )))
     };
+    let mut d_contraction = None;
+    let mut d_order = MOLDEN_D_ORDER;
+    let mut d_engine_to_gto = [0, 1, 2, 3, 4];
     let shells = match method {
         Method::Mndo | Method::MndoD => {
             let e = nddo.element(z)?;
@@ -168,17 +224,23 @@ fn atom_shells(z: u8, position: Vec3, method: Method, nddo: &NddoParameters) -> 
         Method::ZindoS => {
             let params = ZindoParameters::cached()?;
             let e = params.element(z)?;
-            if e.n_orb > 4 {
-                // The engine rejects the d branch, so there are no d
-                // coefficients to write. Emitting the s and p shells and
-                // silently dropping d would produce a file describing a
-                // different molecule.
-                return unsupported("the ZINDO/S d branch is not implemented");
-            }
             // s and p share one exponent in ZINDO/S. Also noted in the title.
             let mut v = vec![(0usize, e.n_s, e.zeta_sp)];
             if e.n_orb >= 4 {
                 v.push((1, e.n_p, e.zeta_sp));
+            }
+            if e.n_orb >= 9 {
+                // The d shell is Zerner's contraction of one or two Slater
+                // functions, one shell below s and p (OpenMOPAC `compfg`).
+                let terms: Vec<(f64, f64)> = (0..2)
+                    .filter(|&k| e.zeta_d[k] >= 1.0e-4)
+                    .map(|k| (e.zeta_d[k], e.zeta_weight[k]))
+                    .collect();
+                let first = terms.first().map_or(0.0, |t| t.0);
+                v.push((2, e.n_s.saturating_sub(1), first));
+                d_contraction = Some(terms);
+                d_order = ZINDO_MOLDEN_D_ORDER;
+                d_engine_to_gto = ZINDO_D_TO_GTO;
             }
             v
         }
@@ -191,7 +253,32 @@ fn atom_shells(z: u8, position: Vec3, method: Method, nddo: &NddoParameters) -> 
             ));
         }
     }
-    Ok(AtomShells { position, shells })
+    Ok(AtomShells {
+        position,
+        shells,
+        d_contraction,
+        d_order,
+        d_engine_to_gto,
+    })
+}
+
+/// Self-overlap of one contraction of primitives whose coefficients already
+/// carry the primitive normalization (as [`slater_to_gauss`] gives them).
+fn contraction_self_overlap(primitives: &[PrimitiveGaussian], l: usize) -> f64 {
+    let double_factorial = [1.0, 1.0, 3.0, 15.0, 105.0][l.min(4)];
+    let norm = |a: f64| {
+        (2.0 * a / std::f64::consts::PI).powf(0.75) * (4.0 * a).sqrt().powi(l as i32)
+            / f64::sqrt(double_factorial)
+    };
+    let mut total = 0.0;
+    for p in primitives {
+        for q in primitives {
+            let overlap: f64 = (2.0 * (p.exponent * q.exponent).sqrt() / (p.exponent + q.exponent))
+                .powf(l as f64 + 1.5);
+            total += p.coefficient / norm(p.exponent) * q.coefficient / norm(q.exponent) * overlap;
+        }
+    }
+    total
 }
 
 /// Build the Gaussian shells, and the permutation from the engine's AO order to
@@ -204,10 +291,32 @@ fn build_basis(atoms: &[AtomShells]) -> Result<(Vec<Shell>, Vec<usize>)> {
     for atom in atoms {
         let block_start = engine_ao;
         for &(l, n, zeta) in &atom.shells {
+            let primitives = match (&atom.d_contraction, l) {
+                (Some(terms), 2) => {
+                    let mut all = Vec::new();
+                    for &(z, w) in terms {
+                        for mut p in slater_to_gauss(DEFAULT_NPRIM, n, l, z, true)? {
+                            p.coefficient *= w;
+                            all.push(p);
+                        }
+                    }
+                    // Zerner's weights normalize the contraction over the
+                    // Slater functions; the STO-6G images overlap a little
+                    // differently, so renormalize over the Gaussians actually
+                    // written (5.8e-5 off for Ti otherwise), or a reader that
+                    // normalizes each contraction breaks C^T S C = I.
+                    let norm = contraction_self_overlap(&all, l).sqrt();
+                    for p in &mut all {
+                        p.coefficient /= norm;
+                    }
+                    all
+                }
+                _ => slater_to_gauss(DEFAULT_NPRIM, n, l, zeta, true)?,
+            };
             shells.push(Shell {
                 centre: atom.position,
                 l,
-                primitives: slater_to_gauss(DEFAULT_NPRIM, n, l, zeta, true)?,
+                primitives,
             });
             match l {
                 // s and p are in the same order on both sides: s, then px, py, pz.
@@ -220,7 +329,7 @@ fn build_basis(atoms: &[AtomShells]) -> Result<(Vec<Shell>, Vec<usize>)> {
                     }
                 }
                 2 => {
-                    for &offset in &MOLDEN_D_ORDER {
+                    for &offset in &atom.d_order {
                         permutation.push(block_start + engine_offset(atom, 2) + offset);
                         file_ao += 1;
                     }
@@ -302,7 +411,7 @@ pub fn molden_string(
         .map(|atom| atom_shells(atom.z, atom.position, method, nddo))
         .collect::<Result<Vec<_>>>()?;
     let (shells, permutation) = build_basis(&atoms)?;
-    let overlap = spherical_overlap_matrix(&shells);
+    let overlap = engine_order_overlap(&atoms, &shells);
     let nao = overlap.rows;
     if nao != orbitals.n_orbitals() {
         return Err(XndoError::InvalidInput(format!(
@@ -434,7 +543,12 @@ fn write_mo_block(
     let occupancy = if unrestricted { 1.0 } else { 2.0 };
     for orbital in 0..nao {
         let _ = writeln!(out, " Sym= {}a", orbital + 1);
-        let _ = writeln!(out, " Ene= {:>18.10}", energies[orbital]);
+        // The format's energies are in Hartree; the engines' are in eV.
+        let _ = writeln!(
+            out,
+            " Ene= {:>18.10}",
+            energies[orbital] * crate::constants::EV_TO_HARTREE
+        );
         let _ = writeln!(out, " Spin= {spin}");
         let _ = writeln!(
             out,
@@ -496,7 +610,7 @@ pub fn gaussian_overlap(
         .map(|atom| atom_shells(atom.z, atom.position, method, nddo))
         .collect::<Result<Vec<_>>>()?;
     let (shells, permutation) = build_basis(&atoms)?;
-    let overlap = spherical_overlap_matrix(&shells);
+    let overlap = engine_order_overlap(&atoms, &shells);
     // Reordered into the file's AO order, which is the order a reader sees.
     let n = overlap.rows;
     let mut reordered = Matrix::zeros(n, n);

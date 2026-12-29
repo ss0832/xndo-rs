@@ -275,6 +275,15 @@ mod spd_overlap_tests {
 /// [`Dual`]/[`crate::dual2::Dual2`] (seeding `r` on the displacement) for the exact first/second
 /// radial derivatives. Products are ordered to keep the scalar on the left of any `f64` factor.
 fn overlap_locals<S: Scalar>(ea: &NddoElement, eb: &NddoElement, r: S) -> Result<[S; 5]> {
+    // Far apart, every overlap is below e^-600 relative to one and is zero.
+    // It must be returned as zero rather than computed: B_k(t) grows like
+    // e^|t| while A_k(p) decays like e^-p, and once |t| passes about 709 the
+    // first overflows to infinity while the second underflows to zero, so
+    // their product is NaN, which reached the Fock matrix and was reported
+    // as an SCF that did not converge.
+    if overlap_is_negligible(ea, eb, r.val()) {
+        return Ok([S::cst(0.0); 5]);
+    }
     // MOPAC `diat.F90` enables `diat2` only for Z <= 17 with fewer than five
     // orbitals, and explicitly routes He and Ne through the general `ss` path.
     let use_diat2 = |e: &NddoElement| e.z <= 17 && e.z != 2 && e.z != 10 && e.n_orb < 5;
@@ -600,6 +609,25 @@ mod tests {
         assert!(params.element(104).is_err());
         assert!(params.element(106).is_err());
     }
+}
+
+/// Whether `r` (Bohr) is so large that every overlap between the two atoms is
+/// negligible, or so large that its A/B factors would overflow. Each overlap
+/// decays like `r^n exp(-r min(zeta_a, zeta_b))`, and the B factor overflows
+/// only when `r |zeta_a - zeta_b| / 2` exceeds about 709, by which point the
+/// overlap is far below double precision against anything it is added to.
+fn overlap_is_negligible(ea: &NddoElement, eb: &NddoElement, r: f64) -> bool {
+    let zetas = |e: &NddoElement| {
+        [e.zeta_s, e.zeta_p]
+            .into_iter()
+            .filter(|z| *z > 1.0e-12)
+            .collect::<Vec<f64>>()
+    };
+    let (za, zb) = (zetas(ea), zetas(eb));
+    let pairs = || za.iter().flat_map(|a| zb.iter().map(move |b| (*a, *b)));
+    let all_decayed = pairs().all(|(a, b)| r * a.min(b) > 600.0);
+    let would_overflow = pairs().any(|(a, b)| 0.5 * r * (a - b).abs() > 650.0);
+    all_decayed || would_overflow
 }
 
 /// A auxiliary integrals `A_k(x) = 1^ t^k e^{-xt} dt`, returned as `[A_0 ... A_12]`.

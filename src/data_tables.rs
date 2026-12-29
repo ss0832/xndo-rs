@@ -113,6 +113,13 @@ pub struct ElementData {
     pub tore: f64,
 }
 
+/// The parsed element table, built once per process.
+pub(crate) fn element_data_cached() -> &'static [ElementData] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Vec<ElementData>> = OnceLock::new();
+    TABLE.get_or_init(element_data)
+}
+
 /// Parse `element_data.csv` into a Z-indexed table (index 0 unused).
 pub fn element_data() -> Vec<ElementData> {
     let table = CsvTable::parse(ELEMENT_DATA_CSV).expect("embedded element_data.csv is valid");

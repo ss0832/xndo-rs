@@ -126,12 +126,42 @@ pub struct VibrationalModes {
 /// derivative needs, most visibly for slowly-converging near-degenerate systems (linear
 /// molecules'  shells). Converging the SCF tighter here removes that error (ZnCl2 1.8e-5
 /// 2.5e-7) while leaving the public energy/gradient tolerances untouched.
-fn tighten_scf_for_hessian(options: &NddoOptions) -> NddoOptions {
+pub(crate) fn tighten_scf_for_hessian(options: &NddoOptions) -> NddoOptions {
     let mut o = options.clone();
     o.e_tol = o.e_tol.min(1.0e-12);
     o.p_tol = o.p_tol.min(1.0e-11);
-    o.max_scf = o.max_scf.max(500);
+    // The iteration limit stays the caller's: a limit is a request, and a
+    // tighter target that needs more iterations than it allows is reported
+    // as an unconverged SCF rather than met by quietly ignoring it.
     o
+}
+
+/// The CPHF pair cutoff in force: the option, else the `XNDO_HESS_CUTOFF`
+/// environment variable. Either must be a finite positive radius in Bohr. A
+/// zero, negative or NaN radius switches every pair off and leaves a Hessian
+/// with no density response at all, so it is an error, and so is a variable
+/// that does not parse, rather than a silent fall-back to the exact Hessian.
+pub(crate) fn hessian_cutoff(options: &NddoOptions) -> Result<Option<f64>> {
+    let (value, source) = match options.hessian_cutoff {
+        Some(v) => (v, "hessian_cutoff"),
+        None => match std::env::var("XNDO_HESS_CUTOFF") {
+            Ok(text) => (
+                text.trim().parse::<f64>().map_err(|_| {
+                    XndoError::InvalidInput(format!(
+                        "XNDO_HESS_CUTOFF must be a radius in Bohr, got {text:?}"
+                    ))
+                })?,
+                "XNDO_HESS_CUTOFF",
+            ),
+            Err(_) => return Ok(None),
+        },
+    };
+    if !(value.is_finite() && value > 0.0) {
+        return Err(XndoError::InvalidInput(format!(
+            "{source} must be a finite positive radius in Bohr, got {value}"
+        )));
+    }
+    Ok(Some(value))
 }
 
 pub fn numerical_hessian(
@@ -321,9 +351,18 @@ fn analytic_hessian_core(
 ) -> Result<Matrix> {
     use crate::dual2::Dual2;
 
+    // Checked before the SCF so a bad radius fails at once.
+    let cutoff = hessian_cutoff(options)?;
     let scf = crate::scf::run_nddo_with_parameters(molecule, params, options)?;
     if scf.unrestricted {
         let _ = step; // UHF path is fully analytic (no finite-difference step).
+        if cutoff.is_some() {
+            return Err(XndoError::InvalidInput(
+                "hessian_cutoff screens the closed-shell (RHF) MNDO response only; \
+                 the open-shell Hessian is always exact"
+                    .into(),
+            ));
+        }
         return analytic_hessian_uhf(molecule, params, options, &scf);
     }
 
@@ -487,11 +526,7 @@ fn analytic_hessian_core(
         }
 
         // Optional perturbation-local CPHF cutoff (smooth switch; None = exact/full).
-        let cutoff = options.hessian_cutoff.or_else(|| {
-            std::env::var("XNDO_HESS_CUTOFF")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        });
+        let cutoff = hessian_cutoff(options)?;
         let atom_pairs = cutoff.map(|_| build_atom_pairs(&core, molecule.atoms.len()));
 
         // CPHF response + relaxation Hessian, streamed in perturbation chunks so
@@ -891,10 +926,9 @@ fn cphf_converged(converged: bool, residual: f64) -> Result<()> {
     if converged {
         return Ok(());
     }
-    Err(XndoError::ScfNotConverged {
-        iterations: CPHF_MAX_ITERATIONS,
-        error: residual,
-    })
+    Err(XndoError::LinearAlgebra(format!(
+        "coupled-perturbed (CPHF) response did not converge after {CPHF_MAX_ITERATIONS} iterations (residual {residual:.3e})"
+    )))
 }
 
 /// Pulay DIIS extrapolation for the CPHF fixed point: solve `B c = [0,1]`
@@ -1262,8 +1296,10 @@ fn analytic_hessian_uhf(
     let fb = build_fock_spin(molecule, &basis, params, &core, &pt, &pb)?;
     let (eps_a, ca) = symmetric_eigen(&fa)?;
     let (eps_b, cb) = symmetric_eigen(&fb)?;
-    let n_alpha = scf.n_occ;
-    let n_beta = scf.n_occ - (options.multiplicity - 1);
+    // The SCF reconciled the molecule's and the options' multiplicity; use its
+    // occupations, not `options.multiplicity`, which may be the unset default.
+    let n_alpha = scf.n_alpha;
+    let n_beta = scf.n_beta;
 
     // 1) Skeleton (fixed-density) second derivative  spin-resolved exchange.
     let mut hess = Matrix::zeros(ndof, ndof);
@@ -1612,6 +1648,30 @@ fn skeleton_fock_ov_spin(
     Ok((gova, govb))
 }
 
+/// DIIS history depth of the open-shell CPHF solve.
+const UCPHF_DIIS_DEPTH: usize = 8;
+
+/// The alpha and beta response blocks as one column vector. The two blocks
+/// differ in shape for an open shell (different occupied and virtual counts),
+/// so they are flattened rather than stacked.
+fn flatten_pair(a: &Matrix, b: &Matrix) -> Matrix {
+    let (na, nb) = (a.as_slice().len(), b.as_slice().len());
+    let mut out = Matrix::zeros(na + nb, 1);
+    out.as_mut_slice()[..na].copy_from_slice(a.as_slice());
+    out.as_mut_slice()[na..].copy_from_slice(b.as_slice());
+    out
+}
+
+/// Inverse of [`flatten_pair`], given the shapes of the two blocks.
+fn unflatten_pair(m: &Matrix, like_a: &Matrix, like_b: &Matrix) -> (Matrix, Matrix) {
+    let na = like_a.as_slice().len();
+    let mut a = Matrix::zeros(like_a.rows, like_a.cols);
+    let mut b = Matrix::zeros(like_b.rows, like_b.cols);
+    a.as_mut_slice().copy_from_slice(&m.as_slice()[..na]);
+    b.as_mut_slice().copy_from_slice(&m.as_slice()[na..]);
+    (a, b)
+}
+
 /// Coupled / CPHF solve for one perturbation (MO occvirt blocks). Iterate
 /// `U = (G_skel + [J(P_tot)  K(P)]_ov) / (_i  _a)` to self-consistency; the  and
 /// channels couple through the total response density `P_tot = P + P` in the Coulomb term.
@@ -1639,6 +1699,8 @@ fn ucphf_ov(
     };
     let mut ua = div(ga, denom_a);
     let mut ub = div(gb, denom_b);
+    let mut hist_u: Vec<Matrix> = Vec::new();
+    let mut hist_e: Vec<Matrix> = Vec::new();
     let mut converged = false;
     let mut residual = f64::INFINITY;
     for _ in 0..CPHF_MAX_ITERATIONS {
@@ -1669,20 +1731,39 @@ fn ucphf_ov(
         }
         let ua_new = div(&rhs_a, denom_a);
         let ub_new = div(&rhs_b, denom_b);
+        // Residual of the fixed-point map on the stacked alpha/beta response.
+        let stacked_new = flatten_pair(&ua_new, &ub_new);
+        let mut err = stacked_new.clone();
         let mut diff = 0.0;
-        for (nv, ov) in ua_new.as_slice().iter().zip(ua.as_slice()) {
-            diff += (nv - ov) * (nv - ov);
+        for (ev, ov) in err
+            .as_mut_slice()
+            .iter_mut()
+            .zip(flatten_pair(&ua, &ub).as_slice())
+        {
+            *ev -= *ov;
+            diff += *ev * *ev;
         }
-        for (nv, ov) in ub_new.as_slice().iter().zip(ub.as_slice()) {
-            diff += (nv - ov) * (nv - ov);
-        }
-        ua = ua_new;
-        ub = ub_new;
         residual = diff.sqrt();
         if residual < CPHF_TOLERANCE {
+            ua = ua_new;
+            ub = ub_new;
             converged = true;
             break;
         }
+        // DIIS on the stacked pair, as the closed-shell solve does. The plain
+        // Jacobi iteration this used to be converges at a rate set by the
+        // orbital Hessian's conditioning, and on a stretched UHF singlet or a
+        // distorted radical it stalled near 1e-8 against the 1e-9 threshold.
+        hist_u.push(stacked_new.clone());
+        hist_e.push(err);
+        if hist_u.len() > UCPHF_DIIS_DEPTH {
+            hist_u.remove(0);
+            hist_e.remove(0);
+        }
+        let next = cphf_diis(&hist_u, &hist_e).unwrap_or(stacked_new);
+        let (na, nb) = unflatten_pair(&next, &ua_new, &ub_new);
+        ua = na;
+        ub = nb;
     }
     cphf_converged(converged, residual)?;
     Ok((ua, ub))

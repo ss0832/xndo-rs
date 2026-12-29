@@ -2,8 +2,9 @@
 
 //! Rust-native L-BFGS geometry optimization.
 //!
-//! [`optimize`] uses the unified analytic-gradient dispatcher and therefore
-//! supports every executable ground-state method. Positions are Bohr
+//! [`optimize`] uses the unified analytic-gradient dispatcher and supports
+//! every executable ground-state method except ZINDO/S, whose energy surface
+//! has no physical minimum. Positions are Bohr
 //! internally; gradients are eV/Bohr.
 
 use crate::error::{Result, XndoError};
@@ -51,7 +52,8 @@ pub struct OptResult {
     pub trajectory: Vec<OptStep>,
 }
 
-/// Optimize the ground-state geometry for any executable native method.
+/// Optimize the ground-state geometry (every executable native method but
+/// ZINDO/S).
 ///
 /// The search direction uses L-BFGS with an Armijo backtracking line search.
 /// Trial geometries require only a single-point energy; analytic gradients are
@@ -80,6 +82,19 @@ pub fn optimize(
     }
     if !method.supports_gradient() {
         return Err(XndoError::InvalidInput(method.execution_error()));
+    }
+    // INDO/S core-core repulsion is Z_A Z_B gamma_AB, finite as R -> 0, so
+    // its energy surface has no physical minimum: an optimization pulls atoms
+    // together (water ends with O-H 0.33 Angstrom, linear) and still reports
+    // convergence. OpenMOPAC refuses geometry operations with INDO for the
+    // same reason ("INDO only performs single-point calculations").
+    if method == Method::ZindoS {
+        return Err(XndoError::InvalidInput(
+            "ZINDO/S is a spectroscopic parameterization whose energy surface has no \
+             physical minimum, so it cannot optimize a geometry (OpenMOPAC refuses \
+             this too); optimize with another method and run ZINDO/S at that geometry"
+                .to_owned(),
+        ));
     }
 
     let nat = molecule.atoms.len();
@@ -287,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_optimizer_runs_every_native_method() {
+    fn unified_optimizer_runs_every_native_method_but_zindo_s() {
         let xyz = "3\nwater\nO 0.0 0.0 0.0\nH 1.05 0.0 0.0\nH -0.30 1.02 0.0\n";
         let molecule = Molecule::from_xyz_str(xyz, 0.0).unwrap();
         let options = NddoOptions::default();
@@ -302,7 +317,6 @@ mod tests {
             Method::Mndo,
             Method::MndoD,
             Method::Mindo3,
-            Method::ZindoS,
         ] {
             let result = optimize(&molecule, method, &options, &opt).unwrap();
             let first = result.trajectory.first().unwrap();

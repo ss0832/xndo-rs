@@ -6,16 +6,18 @@
 //! `parameters_for_INDO_C.F90`.  OpenMOPAC's `INDO` keyword is INDO/S (also
 //! known as ZINDO/S), not the original Pople ground-state INDO model.
 //!
-//! This implementation covers the ordinary 1-AO/4-AO s/p path: RHF/UHF ground
-//! states, vertical spin-adapted singlet/triplet RHF-CIS, and spin-orbital UCIS.
-//! In addition to energies and oscillator strengths, the spectrum API reports
-//! transition/permanent dipoles, state-specific NDO charges, hole/particle
-//! populations and centroids, and a simple charge-transfer distance.  The 9-AO
-//! transition-metal/d-shell branch in OpenMOPAC uses additional irregular
-//! Slater-Condon and double-zeta machinery and is deliberately rejected rather
-//! than silently approximated. The s/p branch includes analytic RHF/UHF
-//! ground-state gradients/Hessians and state-specific RHF-CIS/UCIS
-//! gradients/Hessians.
+//! This implementation covers both of OpenMOPAC's branches: the 1-AO/4-AO s/p
+//! path of the main-group elements and the 9-AO s/p/d path of the transition
+//! metals (Ca, Sc-Cu, Y-Rh, Ag, Au), with its contracted double-zeta d
+//! functions, one-centre Slater-Condon integrals and channel-resolved gammas.
+//! It provides RHF/UHF ground states, vertical spin-adapted singlet/triplet
+//! RHF-CIS, and spin-orbital UCIS. In addition to energies and oscillator
+//! strengths, the spectrum API reports transition/permanent dipoles,
+//! state-specific NDO charges, hole/particle populations and centroids, and a
+//! simple charge-transfer distance. Analytic RHF/UHF ground-state
+//! gradients/Hessians and state-specific RHF-CIS/UCIS gradients/Hessians are
+//! available for every supported element. As in OpenMOPAC, the transition-metal
+//! model is not rotationally invariant (`tests/data/ORACLE_NOTES.md` item 27).
 //! Excited-state optimization and nonadiabatic derivative couplings are not
 //! provided.
 //!
@@ -45,14 +47,14 @@ use crate::math::Vec3;
 use crate::orbitals::OrbitalEnergies;
 use crate::scf::Reference;
 use crate::scf_accel::{
-    lowest_solution, open_shell_starts, sad_density_sp, uniform_valence_density, Accelerator,
-    ScfAccelerator,
+    open_shell_accelerators, open_shell_starts, rhf_instability_escape, sad_density_sp,
+    self_consistent, stable_lowest_solution, uhf_instability_escape, Accelerator, OpenShellSearch,
+    OpenShellStart, PathControls, ScfAccelerator, ScfSettings,
 };
 use crate::system::Molecule;
 use crate::zdo_gradient::{
-    atom_population, exchange_weight_rhf, exchange_weight_uhf, pair_energy, solve_rhf_responses,
-    solve_rhf_second_response, solve_uhf_responses, solve_uhf_second_response, spin_densities,
-    RhfResponse, UhfResponse, UhfSecondResponse,
+    solve_rhf_responses, solve_rhf_second_response, solve_uhf_responses, solve_uhf_second_response,
+    spin_densities, RhfResponse, UhfResponse, UhfSecondResponse,
 };
 
 /// Historical constants used by the OpenMOPAC INDO/S implementation.
@@ -74,6 +76,15 @@ pub const EV_TO_WAVENUMBER_CM1: f64 = 8_065.544_005;
 /// radius. Using the CODATA conversion instead left a 5.5e-5 relative offset on
 /// every ZINDO/S dipole.
 pub const DEBYE_PER_E_BOHR: f64 = crate::constants::BOHR_TO_ANGSTROM * 4.80294;
+
+/// The ground-state SCF dipole ([`ZindoResult::dipole_debye`]) is not computed
+/// by MOPAC's INDO module but by its general `properties/dipole.F90`, which
+/// converts with the 2018 CODATA constants like every other method. Using the
+/// INDO module's 4.80294 there left every ground dipole 5.5e-5 relative below
+/// what MOPAC prints (5.5e-4 D on NaCl). The CIS state, difference and
+/// transition dipoles, and [`ZindoSpectrum::ground_dipole_debye`] that the
+/// CIS listing prints beside them, keep [`DEBYE_PER_E_BOHR`].
+pub const GROUND_DEBYE_PER_E_BOHR: f64 = crate::constants::AU_DIPOLE_TO_DEBYE;
 
 /// OpenMOPAC stores FG14..FG21 multiplied by these integer convention factors
 /// and divides them on entry to INDO/S (`switch.F90`).  FG22..FG24 are unscaled.
@@ -208,13 +219,29 @@ impl ZindoParameters {
         self.elements.get(&z).ok_or(XndoError::MissingElement(z))
     }
 
-    /// Elements in the embedded Zerner table that are currently enabled by the
-    /// s/p implementation (H-like one-AO or s+p four-AO atoms).
+    /// Elements of the embedded Zerner table on the s/p branch (H-like one-AO
+    /// or s+p four-AO atoms). Kept for compatibility; every element of the
+    /// table is supported, see [`Self::supported_elements`].
     pub fn supported_sp_elements(&self) -> Vec<u8> {
         let mut z: Vec<u8> = self
             .elements
             .values()
             .filter(|e| e.is_sp_supported())
+            .map(|e| e.z)
+            .collect();
+        z.sort_unstable();
+        z
+    }
+}
+
+impl ZindoParameters {
+    /// Every element of the embedded Zerner table: the s/p branch and the
+    /// 9-AO transition-metal branch.
+    pub fn supported_elements(&self) -> Vec<u8> {
+        let mut z: Vec<u8> = self
+            .elements
+            .values()
+            .filter(|e| e.is_sp_supported() || e.has_d())
             .map(|e| e.z)
             .collect();
         z.sort_unstable();
@@ -230,8 +257,23 @@ pub struct ZindoOptions {
     pub max_scf: usize,
     pub e_tol_ev: f64,
     pub p_tol: f64,
-    /// Linear density damping: `P_next = (1 - damping) P_new + damping P_old`.
+    /// Density damping, `P_next = (1 - damping) P_new + damping P_old`, in
+    /// `[0, 1)`. It applies with or without an accelerator. Zero means none,
+    /// except with `ScfAccelerator::None`, where the plain iteration takes 0.20.
     pub damping: f64,
+    /// Virtual-space level shift in eV, `F + shift (I - P/n)`, RHF and UHF. It
+    /// changes only the path: the converged solution and the orbital energies
+    /// reported are those of the unshifted Fock matrix.
+    pub level_shift_ev: f64,
+    /// Penalty in eV added to the diagonal of every transition-metal d orbital
+    /// at the first iteration and annealed linearly to zero over
+    /// `d_penalty_iters`; no iteration with the penalty on is accepted as
+    /// converged, so the solution is a true one of the unpenalised Fock
+    /// matrix. It keeps electrons off the metal d shell early on, as the NDDO
+    /// driver's option of the same name does.
+    pub d_penalty_start: f64,
+    /// Iterations over which `d_penalty_start` anneals to zero.
+    pub d_penalty_iters: usize,
     /// SCF convergence accelerator. Defaults to A-DIIS then CDIIS, as the NDDO
     /// driver does.
     ///
@@ -241,9 +283,10 @@ pub struct ZindoOptions {
     /// converge to a solution 7.3 eV above the correct one when its bond lay
     /// along z, and what stopped benzene converging at all
     /// (`tests/data/ORACLE_NOTES.md` items 18 and 19).
-    ///
-    /// `damping` is used only when this is `ScfAccelerator::None`.
     pub accelerator: ScfAccelerator,
+    /// How widely an open-shell SCF searches for the lowest solution;
+    /// `Standard` (the default) or `Extended`. See [`OpenShellSearch`].
+    pub open_shell_search: OpenShellSearch,
     /// Commutator norm below which A-DIIS hands over to CDIIS.
     pub adiis_switch: f64,
     /// Memory budget for the accelerator history, in MiB.
@@ -261,11 +304,15 @@ impl Default for ZindoOptions {
             charge: 0.0,
             multiplicity: 1,
             reference: Reference::Auto,
-            max_scf: 250,
+            max_scf: 300,
             e_tol_ev: 1.0e-8,
             p_tol: 1.0e-7,
-            damping: 0.20,
+            damping: 0.0,
+            level_shift_ev: 0.0,
+            d_penalty_start: 0.0,
+            d_penalty_iters: 0,
             accelerator: ScfAccelerator::AdiisCdiis,
+            open_shell_search: OpenShellSearch::Standard,
             adiis_switch: 0.1,
             scf_memory_mb: 512,
             n_states: 10,
@@ -368,6 +415,10 @@ pub struct CiContribution {
     /// 1-based virtual MO index.
     pub virtual_orbital: usize,
     pub coefficient: f64,
+    /// The spin channel of a UCIS excitation, `Some("alpha")` or
+    /// `Some("beta")`; `None` for a spin-adapted RHF-CIS configuration.
+    /// Without it, alpha 4->5 and beta 4->5 read the same.
+    pub channel: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -489,10 +540,10 @@ impl ZBasis {
         let mut atom_norb = Vec::with_capacity(mol.atoms.len());
         for (ia, atom) in mol.atoms.iter().enumerate() {
             let e = params.element(atom.z)?;
-            if !e.is_sp_supported() {
+            if !(e.is_sp_supported() || e.has_d()) {
                 return Err(XndoError::InvalidInput(format!(
-                    "ZINDO/S d-shell element Z={} requires OpenMOPAC's 9-AO transition-metal branch; xndo-rs v0.2.4 enables only the 1/4-AO s/p path",
-                    atom.z
+                    "ZINDO/S element Z={} has an unsupported basis of {} AOs",
+                    atom.z, e.n_orb
                 )));
             }
             atom_offset.push(aos.len());
@@ -595,9 +646,378 @@ fn sp_overlap_block_g<S: Scalar>(ei: &ZindoElement, ej: &ZindoElement, d: [S; 3]
     }
 }
 
-fn sp_overlap_block(ei: &ZindoElement, ri: Vec3, ej: &ZindoElement, rj: Vec3) -> [[f64; 4]; 4] {
-    let d = rj - ri;
-    sp_overlap_block_g(ei, ej, [d.x, d.y, d.z])
+// ---------------------------------------------------------------------------
+// Transition metals: the 9-AO (s, p, d) branch of OpenMOPAC's INDO/S.
+//
+// PROVENANCE: openmopac/mopac v23.2.5 (Apache-2.0), Copyright 2021 Virginia
+// Polytechnic Institute and State University. `src/INDO/integral.F90`
+// (`replsn`, `uform`, `dipol`) and `src/INDO/ovlp.F90` (`ovlap`).
+//
+// ZINDO/S AO order on a 9-AO atom is OpenMOPAC's INDO order:
+//   s, px, py, pz, d(z2), d(x2-y2), d(xy), d(xz), d(yz).
+// Every AO is the standard real Slater function with positive phase
+// (d(z2) ~ 3z^2 - r^2), which is the convention MOPAC's dipole table
+// (`dipol`) assumes. Rotational-invariance ("irregular") one-centre integrals
+// are not included, exactly as in OpenMOPAC's default (`ifroti = 0`), so a
+// transition-metal energy depends weakly on the molecule's orientation
+// (tests/data/ORACLE_NOTES.md item 27, docs/methods.md).
+// ---------------------------------------------------------------------------
+
+/// Angular momentum of each ZINDO/S AO slot.
+const ZINDO_L: [u8; 9] = [0, 1, 1, 1, 2, 2, 2, 2, 2];
+/// Signed magnetic number of each slot of the *local* diatomic frame used by
+/// [`crate::rotations::Rotation`] (s, p0, p+1, p-1, d0, d+1, d-1, d+2, d-2).
+const LOCAL_M: [i8; 9] = [0, 0, 1, -1, 0, 1, -1, 2, -2];
+/// For each ZINDO/S AO, the index of the same real function in the global
+/// AO order of [`crate::rotations::Rotation`] (s, px, py, pz, x2-y2, xz, z2,
+/// yz, xy).
+const ZINDO_TO_ROTATION: [usize; 9] = [0, 1, 2, 3, 6, 4, 8, 5, 7];
+/// Phase that turns each Rotation-convention function into the standard
+/// positive-phase real function. Fixed by brute-force quadrature in
+/// `tests::spd_overlap_matches_brute_force_quadrature`.
+const ZINDO_PHASE: [f64; 9] = [1.0; 9];
+
+/// Index of the d channel in the two-centre gamma matrices (0 = s/p, 1 = d).
+#[inline]
+fn zindo_channel(orb: usize) -> usize {
+    usize::from(orb >= 4)
+}
+
+impl ZindoElement {
+    /// True for the 9-AO transition-metal branch.
+    #[inline]
+    fn has_d(&self) -> bool {
+        self.n_orb == 9
+    }
+
+    /// Mataga-Nishimoto one-centre parameter of a gamma channel:
+    /// F0(ss) for s/p, F0(dd) for d.
+    #[inline]
+    fn channel_f0(&self, channel: usize) -> f64 {
+        if channel == 0 {
+            self.fg[11]
+        } else {
+            self.fg[13]
+        }
+    }
+
+    /// Share of the core charge assigned to each gamma channel, `Z * w`.
+    /// OpenMOPAC `replsn`: `fracs = (fg(mic1) + 2 fg(mic2)) / zcore`, the
+    /// expected number of s electrons of the neutral atom over its core charge.
+    fn channel_core(&self) -> [f64; 2] {
+        if self.has_d() && self.core_charge > 0.0 {
+            let fracs = (self.fg[9] + 2.0 * self.fg[8]) / self.core_charge;
+            [self.core_charge * fracs, self.core_charge * (1.0 - fracs)]
+        } else {
+            [self.core_charge, 0.0]
+        }
+    }
+
+    /// Principal quantum number and contracted radial exponents of shell `l`.
+    fn shell(&self, l: u8) -> (u8, [(f64, f64); 2], usize) {
+        match l {
+            0 => (self.n_s, [(self.zeta_sp, 1.0), (0.0, 0.0)], 1),
+            1 => (self.n_p, [(self.zeta_sp, 1.0), (0.0, 0.0)], 1),
+            _ => {
+                // MOPAC `ovlap` skips a primitive whose exponent is below 1e-4.
+                let mut terms = [(0.0, 0.0); 2];
+                let mut count = 0;
+                for k in 0..2 {
+                    if self.zeta_d[k] >= 1.0e-4 {
+                        terms[count] = (self.zeta_d[k], self.zeta_weight[k]);
+                        count += 1;
+                    }
+                }
+                (self.n_s.saturating_sub(1).max(1), terms, count)
+            }
+        }
+    }
+}
+
+/// Two-centre gamma matrix of an atom pair, `G[a][b]` for channel `a` on A and
+/// channel `b` on B (eV). OpenMOPAC `replsn` uses F0(ss) for every s/p AO and
+/// F0(dd) for every d AO of the two atoms, so a d AO on A meeting an s/p AO
+/// on B uses `gamma1(F0dd_A, F0ss_B)`. Entries for a channel an atom does not
+/// have are zero.
+fn pair_gammas<S: Scalar>(ea: &ZindoElement, eb: &ZindoElement, r_ang: S) -> [[S; 2]; 2] {
+    let mut g = [[S::cst(0.0); 2]; 2];
+    let na = if ea.has_d() { 2 } else { 1 };
+    let nb = if eb.has_d() { 2 } else { 1 };
+    for (a, row) in g.iter_mut().enumerate().take(na) {
+        for (b, slot) in row.iter_mut().enumerate().take(nb) {
+            *slot = gamma1_g(ea.channel_f0(a), eb.channel_f0(b), r_ang);
+        }
+    }
+    g
+}
+
+/// Core-core repulsion of a pair from its gamma matrix: `sum_ab Zw_a Zw_b G_ab`.
+fn pair_core<S: Scalar>(ea: &ZindoElement, eb: &ZindoElement, g: &[[S; 2]; 2]) -> S {
+    let za = ea.channel_core();
+    let zb = eb.channel_core();
+    let mut v = S::cst(0.0);
+    for a in 0..2 {
+        for b in 0..2 {
+            if za[a] != 0.0 && zb[b] != 0.0 {
+                v = v + g[a][b] * (za[a] * zb[b]);
+            }
+        }
+    }
+    v
+}
+
+/// Zerner's resonance weighting factor of a local sigma/pi/delta component.
+/// MOPAC weights same-l pairs only, averaging the two centres' factors; for d
+/// all three factors are 1.
+#[inline]
+fn resonance_weight(la: u8, lb: u8, m: u8) -> f64 {
+    if la != lb {
+        return 1.0;
+    }
+    match (la, m) {
+        (1, 0) => F_P_SIGMA,
+        (1, 1) => F_P_PI,
+        _ => 1.0,
+    }
+}
+
+/// Diatomic overlap block between an atom with at least one d shell and any
+/// other atom, in ZINDO/S AO order, row-major `ni x nj`. With `weighted`, the
+/// Zerner sigma/pi factors are folded in, which is the quantity the resonance
+/// integral consumes (see [`sp_overlap_block_g`]).
+fn spd_overlap_block_g<S: Scalar>(
+    ei: &ZindoElement,
+    ej: &ZindoElement,
+    d: [S; 3],
+    weighted: bool,
+) -> Vec<S> {
+    let ni = ei.n_orb;
+    let nj = ej.n_orb;
+    let mut out = vec![S::cst(0.0); ni * nj];
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if r.val() < 1.0e-14 {
+        return out;
+    }
+    let rot = crate::rotations::Rotation::build(d, true);
+    let mut local = [[S::cst(0.0); 9]; 9];
+    for (a, row) in local.iter_mut().enumerate().take(ni) {
+        for (b, slot) in row.iter_mut().enumerate().take(nj) {
+            if LOCAL_M[a] != LOCAL_M[b] {
+                continue;
+            }
+            let (la, lb) = (ZINDO_L[a], ZINDO_L[b]);
+            let m = LOCAL_M[a].unsigned_abs();
+            let (na, ta, ca) = ei.shell(la);
+            let (nb, tb, cb) = ej.shell(lb);
+            let mut acc = S::cst(0.0);
+            for &(za, wa) in ta.iter().take(ca) {
+                for &(zb, wb) in tb.iter().take(cb) {
+                    acc = acc
+                        + crate::overlap_numeric::overlap_sto(na, za, la, m, nb, zb, lb, r)
+                            * (wa * wb);
+                }
+            }
+            let w = if weighted {
+                resonance_weight(la, lb, m)
+            } else {
+                1.0
+            };
+            *slot = acc * w;
+        }
+    }
+    // Global (Rotation order) block, then reorder to ZINDO/S AO order.
+    let mut global = [[S::cst(0.0); 9]; 9];
+    for (g, grow) in global.iter_mut().enumerate().take(ni) {
+        for (h, slot) in grow.iter_mut().enumerate().take(nj) {
+            let mut acc = S::cst(0.0);
+            for (a, lrow) in local.iter().enumerate().take(ni) {
+                let ra = rot.coeff(g, a);
+                for (b, &l) in lrow.iter().enumerate().take(nj) {
+                    acc = acc + ra * rot.coeff(h, b) * l;
+                }
+            }
+            *slot = acc;
+        }
+    }
+    for i in 0..ni {
+        let gi = if ni == 9 { ZINDO_TO_ROTATION[i] } else { i };
+        let pi = if ni == 9 { ZINDO_PHASE[i] } else { 1.0 };
+        for j in 0..nj {
+            let gj = if nj == 9 { ZINDO_TO_ROTATION[j] } else { j };
+            let pj = if nj == 9 { ZINDO_PHASE[j] } else { 1.0 };
+            out[i * nj + j] = global[gi][gj] * (pi * pj);
+        }
+    }
+    out
+}
+
+/// Resonance-weighted overlap block of any ZINDO/S atom pair, row-major
+/// `ni x nj`. s/p pairs keep the closed s/p kernel the oracle suite was built
+/// on; pairs with a d shell take the general spd kernel.
+fn overlap_block_g<S: Scalar>(ei: &ZindoElement, ej: &ZindoElement, d: [S; 3]) -> Vec<S> {
+    if ei.has_d() || ej.has_d() {
+        return spd_overlap_block_g(ei, ej, d, true);
+    }
+    let block = sp_overlap_block_g(ei, ej, d);
+    let (ni, nj) = (ei.n_orb, ej.n_orb);
+    let mut out = Vec::with_capacity(ni * nj);
+    for row in block.iter().take(ni) {
+        out.extend(row.iter().take(nj).copied());
+    }
+    out
+}
+
+/// One-centre Coulomb `(aa|bb)` and exchange `(ab|ab)` integrals between AO
+/// slots `a` and `b` of one atom (eV), OpenMOPAC `replsn` with `ifroti = 0`.
+/// FG14..FG21 are already in their runtime convention (divided by
+/// `FG_SCALE_14_24`), so the integer coefficients are MOPAC's own.
+fn one_centre_jk(e: &ZindoElement, a: usize, b: usize) -> (f64, f64) {
+    let f = &e.fg;
+    let (f0ss, f0sd, f0dd) = (f[11], f[12], f[13]);
+    let (g1sp, f2pp, g2sd) = (f[14], f[15], f[16]);
+    let (g1pd, f2pd, g3pd) = (f[17], f[18], f[19]);
+    let (f2dd, f4dd) = (f[20], f[21]);
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let (la, lb) = (ZINDO_L[lo], ZINDO_L[hi]);
+    if lo == hi {
+        let j = match la {
+            0 => f0ss,
+            1 => f0ss + 4.0 * f2pp,
+            _ => f0dd + 4.0 * f2dd + 36.0 * f4dd,
+        };
+        return (j, j);
+    }
+    match (la, lb) {
+        (0, 1) => (f0ss, g1sp),
+        (1, 1) => (f0ss - 2.0 * f2pp, 3.0 * f2pp),
+        (0, 2) => (f0sd, g2sd),
+        (1, 2) => {
+            // p = x, y, z (1..=3); d = z2, x2-y2, xy, xz, yz (4..=8).
+            let p = lo - 1;
+            let d = hi - 4;
+            const J: [[f64; 3]; 5] = [
+                [-2.0, -2.0, 4.0],
+                [2.0, 2.0, -4.0],
+                [2.0, 2.0, -4.0],
+                [2.0, -4.0, 2.0],
+                [-4.0, 2.0, 2.0],
+            ];
+            let big = 3.0 * g1pd + 24.0 * g3pd;
+            let small = 15.0 * g3pd;
+            let k = match (d, p) {
+                (0, 0) | (0, 1) => g1pd + 18.0 * g3pd,
+                (0, 2) => 4.0 * g1pd + 27.0 * g3pd,
+                (1, 2) | (2, 2) | (3, 1) | (4, 0) => small,
+                _ => big,
+            };
+            (f0sd + J[d][p] * f2pd, k)
+        }
+        _ => {
+            // d-d, lo < hi: 4 z2, 5 x2-y2, 6 xy, 7 xz, 8 yz.
+            match (lo, hi) {
+                (4, 5) | (4, 6) => (f0dd - 4.0 * f2dd + 6.0 * f4dd, 4.0 * f2dd + 15.0 * f4dd),
+                (5, 6) => (f0dd + 4.0 * f2dd - 34.0 * f4dd, 35.0 * f4dd),
+                (4, 7) | (4, 8) => (f0dd + 2.0 * f2dd - 24.0 * f4dd, f2dd + 30.0 * f4dd),
+                _ => (f0dd - 2.0 * f2dd - 4.0 * f4dd, 3.0 * f2dd + 20.0 * f4dd),
+            }
+        }
+    }
+}
+
+/// Zerner U-form one-centre diagonal energy of a 9-AO atom (eV), OpenMOPAC
+/// `uform` (`nbeta = 5`, `nbf = 9`). The three neutral-atom configurations
+/// d(n-2)s2, d(n-1)s1 and d(n)s0 are weighted by FG8, FG9 and FG10; s and p
+/// have no d(n)s0 entry and are renormalised by FG8 + FG9.
+fn uform_d(e: &ZindoElement, orb: usize) -> f64 {
+    let f = &e.fg;
+    let (f0ss, f0sd, f0dd) = (f[11], f[12], f[13]);
+    let (g1sp, f2pp, g2sd) = (f[14], f[15], f[16]);
+    let (g1pd, g3pd, f2dd, f4dd) = (f[17], f[19], f[20], f[21]);
+    let icore = e.core_charge.round();
+    let weight = |ic: usize| f[8 + (2 - ic)];
+    match ZINDO_L[orb] {
+        0 => {
+            let mut v = 0.0;
+            for ic in [2usize, 1] {
+                let is = ic as f64;
+                let id = icore - is;
+                let u = f[1 + (2 - ic)] - (is - 1.0) * f0ss - id * (f0sd - 0.5 * g2sd);
+                v += u * weight(ic);
+            }
+            v / (f[8] + f[9])
+        }
+        1 => {
+            let mut v = 0.0;
+            for ic in [2usize, 1] {
+                let ip = 1.0;
+                // "ZINDO has d->p for Ca and s->p for all else" (uform).
+                let (is, id) = if e.z != 20 {
+                    (ic as f64 - ip, icore - ic as f64)
+                } else {
+                    (ic as f64, icore - ic as f64 - 1.0)
+                };
+                let u = f[3 + (2 - ic)]
+                    - (ip - 1.0) * (f0ss - 2.0 * f2pp)
+                    - is * (f0ss - 0.5 * g1sp)
+                    - id * (f0sd - g1pd - 10.5 * g3pd);
+                v += u * weight(ic);
+            }
+            v / (f[8] + f[9])
+        }
+        _ => {
+            let mut v = 0.0;
+            for ic in [2usize, 1, 0] {
+                let is = ic as f64;
+                let id = icore - is;
+                let u = f[5 + (2 - ic)]
+                    - (id - 1.0) * (f0dd - f2dd * 14.0 / 9.0 - f4dd * 14.0)
+                    - is * (f0sd - 0.5 * g2sd);
+                v += u * weight(ic);
+            }
+            v
+        }
+    }
+}
+
+/// One-centre `<p|r|d>` radial factor of a 9-AO atom (Bohr), OpenMOPAC
+/// `dipol`: `sum_k w_k t(zeta_sp, zeta_d,k)` with the angular factor 1/sqrt(5)
+/// folded in, so that `<px|x|d(x2-y2)> = pd`.
+fn pd_radial(e: &ZindoElement) -> f64 {
+    let n = e.n_s as i32;
+    let fact = |k: i32| -> f64 { (1..=k).map(f64::from).product() };
+    let a = e.zeta_sp;
+    let mut pd = 0.0;
+    for k in 0..2 {
+        let b = e.zeta_d[k];
+        if b <= 0.0 {
+            continue;
+        }
+        let t = ((2.0 * a).powi(2 * n + 1) * (2.0 * b).powi(2 * n - 1)
+            / (fact(2 * n) * fact(2 * n - 2) * 5.0))
+            .sqrt()
+            * fact(2 * n)
+            / (a + b).powi(2 * n + 1);
+        pd += t * e.zeta_weight[k];
+    }
+    pd
+}
+
+/// `<p_axis | r_dir | d>` angular coefficient (multiplies [`pd_radial`]) for
+/// the standard positive-phase real functions; `p` and `dir` are 0..3
+/// (x, y, z), `d` is 0..5 (z2, x2-y2, xy, xz, yz). Equivalent to OpenMOPAC's
+/// `dipol` table, which stores `-<mu|r|nu>`.
+fn pd_angular(p: usize, d: usize, dir: usize) -> f64 {
+    let s3 = 3.0_f64.sqrt();
+    match (d, p, dir) {
+        (0, 0, 0) | (0, 1, 1) => -1.0 / s3,
+        (0, 2, 2) => 2.0 / s3,
+        (1, 0, 0) => 1.0,
+        (1, 1, 1) => -1.0,
+        (2, 0, 1) | (2, 1, 0) => 1.0,
+        (3, 0, 2) | (3, 2, 0) => 1.0,
+        (4, 1, 2) | (4, 2, 1) => 1.0,
+        _ => 0.0,
+    }
 }
 
 fn build_overlap(mol: &Molecule, params: &ZindoParameters, basis: &ZBasis) -> Result<Matrix> {
@@ -611,11 +1031,12 @@ fn build_overlap(mol: &Molecule, params: &ZindoParameters, basis: &ZBasis) -> Re
             let ej = params.element(mol.atoms[ja].z)?;
             let oj = basis.atom_offset[ja];
             let nj = basis.atom_norb[ja];
-            let block = sp_overlap_block(ei, mol.atoms[ia].position, ej, mol.atoms[ja].position);
+            let d = mol.atoms[ja].position - mol.atoms[ia].position;
+            let block = overlap_block_g(ei, ej, [d.x, d.y, d.z]);
             for li in 0..ni {
                 for lj in 0..nj {
-                    s[(oi + li, oj + lj)] = block[li][lj];
-                    s[(oj + lj, oi + li)] = block[li][lj];
+                    s[(oi + li, oj + lj)] = block[li * nj + lj];
+                    s[(oj + lj, oi + li)] = block[li * nj + lj];
                 }
             }
         }
@@ -696,9 +1117,19 @@ fn build_jk(
             if am.atom != an.atom {
                 let r_ang = (mol.atoms[am.atom].position - mol.atoms[an.atom].position).norm()
                     * ZINDO_AU2ANG;
-                let g = gamma1(em.fg[11], en.fg[11], r_ang);
+                let g = gamma1(
+                    em.channel_f0(zindo_channel(am.orb)),
+                    en.channel_f0(zindo_channel(an.orb)),
+                    r_ang,
+                );
                 j[(mu, nu)] = g;
                 // k stays zero: (mu nu|mu nu) vanishes across atoms under ZDO.
+                continue;
+            }
+            if em.has_d() {
+                let (jv, kv) = one_centre_jk(em, am.orb, an.orb);
+                j[(mu, nu)] = jv;
+                k[(mu, nu)] = kv;
                 continue;
             }
             let f0 = em.fg[11];
@@ -727,7 +1158,7 @@ fn build_jk(
         for ja in (ia + 1)..mol.atoms.len() {
             let ej = params.element(mol.atoms[ja].z)?;
             let r_ang = (mol.atoms[ia].position - mol.atoms[ja].position).norm() * ZINDO_AU2ANG;
-            ecore += ei.core_charge * ej.core_charge * gamma1(ei.fg[11], ej.fg[11], r_ang);
+            ecore += pair_core(ei, ej, &pair_gammas(ei, ej, r_ang));
         }
     }
     Ok((j, k, ecore))
@@ -744,14 +1175,21 @@ fn build_core(
     for mu in 0..n {
         let a = basis.aos[mu];
         let ea = params.element(mol.atoms[a.atom].z)?;
-        let mut diag = uform_sp(ea, a.orb);
+        let mut diag = if ea.has_d() {
+            uform_d(ea, a.orb)
+        } else {
+            uform_sp(ea, a.orb)
+        };
+        let ca = zindo_channel(a.orb);
         for ib in 0..mol.atoms.len() {
             if ib == a.atom {
                 continue;
             }
             let eb = params.element(mol.atoms[ib].z)?;
             let r_ang = (mol.atoms[a.atom].position - mol.atoms[ib].position).norm() * ZINDO_AU2ANG;
-            diag -= eb.core_charge * gamma1(ea.fg[11], eb.fg[11], r_ang);
+            let g = pair_gammas(ea, eb, r_ang);
+            let zb = eb.channel_core();
+            diag -= zb[0] * g[ca][0] + zb[1] * g[ca][1];
         }
         h[(mu, mu)] = diag;
         for nu in 0..mu {
@@ -855,10 +1293,29 @@ fn build_fock_uhf(
 }
 
 fn atomic_density(mol: &Molecule, params: &ZindoParameters, basis: &ZBasis) -> Result<Matrix> {
-    Ok(sad_density_sp(
-        basis.nao(),
-        &valence_shells(mol, params, basis)?,
-    ))
+    let mut p = sad_density_sp(basis.nao(), &valence_shells(mol, params, basis)?);
+    // A 9-AO atom starts from its own neutral-atom configuration mixture: the
+    // expected s population FG9 + 2 FG8 in s, the rest spread over the five d
+    // AOs, and the 4p shell empty -- not s2 p(n-2)/3, which is what the
+    // shared s/p guess would make of a transition metal.
+    for (ia, atom) in mol.atoms.iter().enumerate() {
+        let e = params.element(atom.z)?;
+        if !e.has_d() {
+            continue;
+        }
+        let o = basis.atom_offset[ia];
+        let zc = e.core_charge.max(0.0);
+        let ns = (e.fg[9] + 2.0 * e.fg[8]).clamp(0.0, zc.min(2.0));
+        let nd = (zc - ns).max(0.0) / 5.0;
+        p[(o, o)] = ns;
+        for q in 1..4 {
+            p[(o + q, o + q)] = 0.0;
+        }
+        for q in 4..9 {
+            p[(o + q, o + q)] = nd;
+        }
+    }
+    Ok(p)
 }
 
 /// `(first AO index, AO count, core charge)` per atom, the shape the shared
@@ -911,18 +1368,6 @@ fn electron_partition(ne: usize, multiplicity: usize) -> Result<(usize, usize)> 
     Ok((n_beta + unpaired, n_beta))
 }
 
-fn damp_density(raw: &Matrix, old: &Matrix, damping: f64) -> Matrix {
-    if damping <= 0.0 {
-        return raw.clone();
-    }
-    let mut result = raw.clone();
-    for index in 0..result.as_slice().len() {
-        result.as_mut_slice()[index] =
-            (1.0 - damping) * raw.as_slice()[index] + damping * old.as_slice()[index];
-    }
-    result
-}
-
 fn sub_matrix(a: &Matrix, b: &Matrix) -> Matrix {
     let mut result = Matrix::zeros(a.rows, a.cols);
     for index in 0..result.as_slice().len() {
@@ -956,6 +1401,7 @@ pub fn run_zindo_s(
     params: &ZindoParameters,
     options: &ZindoOptions,
 ) -> Result<ZindoResult> {
+    mol.validate_geometry()?;
     let basis = ZBasis::build(mol, params)?;
     let n = basis.nao();
     if n == 0 {
@@ -963,12 +1409,9 @@ pub fn run_zindo_s(
             "ZINDO/S molecule has no basis functions".into(),
         ));
     }
-    let ne = electron_count(mol, params, options.charge)?;
-    let multiplicity = if options.multiplicity == 1 && mol.multiplicity != 1 {
-        mol.multiplicity
-    } else {
-        options.multiplicity
-    };
+    let (charge, multiplicity) =
+        crate::system::resolve_charge_multiplicity(mol, options.charge, options.multiplicity)?;
+    let ne = electron_count(mol, params, charge)?;
     let (n_alpha, n_beta) = electron_partition(ne, multiplicity)?;
     if n_alpha > n || n_beta > n {
         return Err(XndoError::InvalidInput(format!(
@@ -994,9 +1437,28 @@ pub fn run_zindo_s(
     let h = build_core(mol, params, &basis, &overlap)?;
     let (j, k, core_ev) = build_jk(mol, params, &basis)?;
     let guess = atomic_density(mol, params, &basis)?;
-    let damping = options.damping.clamp(0.0, 0.95);
-    let mut last_e = f64::INFINITY;
-    let mut last_err = f64::INFINITY;
+    // The metal d orbitals the optional d penalty raises.
+    let d_aos: Vec<usize> = basis
+        .aos
+        .iter()
+        .enumerate()
+        .filter(|(_, ao)| ao.orb >= 4)
+        .map(|(i, _)| i)
+        .collect();
+    let controls = PathControls::new(
+        &ScfSettings {
+            e_tol_ev: options.e_tol_ev,
+            p_tol: options.p_tol,
+            max_scf: options.max_scf,
+            adiis_switch: options.adiis_switch,
+            level_shift_ev: options.level_shift_ev,
+            damping: options.damping,
+            penalty_start_ev: options.d_penalty_start,
+            penalty_iters: options.d_penalty_iters,
+        },
+        options.accelerator,
+        d_aos,
+    )?;
     // Start from the superposition of atomic densities itself.
     //
     // This used to diagonalise the SAD matrix and take its leading columns. That
@@ -1015,80 +1477,113 @@ pub fn run_zindo_s(
     // it is the guess; the NDDO driver uses its own SAD the same way.
     if reference == Reference::Rhf {
         let n_occ = n_alpha;
-        let mut p = guess.clone();
-        let mut accel = Accelerator::new(
-            basis.nao(),
-            options.accelerator,
-            options.adiis_switch,
-            options.scf_memory_mb,
-        );
-        for iter in 1..=options.max_scf {
-            let f = build_fock_closed(&h, &p, &j, &k, &basis);
-            // The energy belongs to the density that built this Fock, so it is
-            // evaluated here rather than from a second Fock build after the
-            // update -- which is also what removes the duplicate build this loop
-            // used to do every iteration.
-            let e = 0.5 * p.frobenius_dot(&add_matrix(&h, &f));
-            let f_use = accel.step(f, &p);
-            let (_, c) = symmetric_eigen(&f_use)?;
-            let raw = c.leading_columns_gram(n_occ, 2.0);
-            let p_next = if accel.is_active() {
-                raw
-            } else {
-                damp_density(&raw, &p, damping)
-            };
-            let p_err = p_next.rms_difference(&p);
-            let e_err = (e - last_e).abs();
-            p = p_next;
-            last_e = e;
-            last_err = p_err;
-            if iter > 1 && p_err < options.p_tol && e_err < options.e_tol_ev {
-                let f0 = build_fock_closed(&h, &p, &j, &k, &basis);
-                let (eps, c) = symmetric_eigen(&f0)?;
-                let p_final = c.leading_columns_gram(n_occ, 2.0);
-                let f_final = build_fock_closed(&h, &p_final, &j, &k, &basis);
-                let electronic_ev = 0.5 * p_final.frobenius_dot(&add_matrix(&h, &f_final));
-                let dipole = scale3(
-                    permanent_dipole_au(
-                        mol,
-                        params,
-                        &basis,
-                        &p_final,
-                        &ao_position_matrices(mol, params, &basis)?,
-                    )?,
-                    DEBYE_PER_E_BOHR,
-                );
-                return Ok(ZindoResult {
-                    density: p_final.clone(),
-                    fock: f_final,
-                    fock_beta: None,
-                    mo_coeff: c,
-                    mo_coeff_beta: None,
-                    mo_energies_ev: eps,
-                    mo_energies_beta_ev: None,
-                    n_occ,
-                    n_alpha,
-                    n_beta,
-                    spin_density: None,
-                    unrestricted: false,
-                    electronic_ev,
-                    core_ev,
-                    total_ev: electronic_ev + core_ev,
-                    charges: charges(mol, params, &basis, &p_final)?,
-                    dipole_debye: dipole,
-                    dipole_magnitude_debye: norm3(dipole),
-                    iterations: iter,
-                    converged: true,
-                });
+        let solve = |start: Matrix| -> Result<ZindoResult> {
+            let mut p = start;
+            let mut last_e = f64::INFINITY;
+            let mut last_err = f64::INFINITY;
+            let mut accel = Accelerator::new(
+                basis.nao(),
+                options.accelerator,
+                options.adiis_switch,
+                options.scf_memory_mb,
+            );
+            for iter in 1..=options.max_scf {
+                let f = build_fock_closed(&h, &p, &j, &k, &basis);
+                // The energy belongs to the density that built this Fock, so it
+                // is evaluated here rather than from a second Fock build after
+                // the update -- which is also what removes the duplicate build
+                // this loop used to do every iteration.
+                let e = 0.5 * p.frobenius_dot(&add_matrix(&h, &f));
+                let f_use = controls.fock_to_diagonalise(accel.step(f, &p), &p, 2.0, iter - 1);
+                let (_, c) = symmetric_eigen(&f_use)?;
+                let raw = c.leading_columns_gram(n_occ, 2.0);
+                let p_err = raw.rms_difference(&p);
+                let p_next = controls.damp(raw, &p);
+                let e_err = (e - last_e).abs();
+                p = p_next;
+                last_e = e;
+                last_err = p_err;
+                if iter > 1
+                    && !controls.penalty_active(iter - 1)
+                    && p_err < options.p_tol
+                    && e_err < options.e_tol_ev
+                    && self_consistent(
+                        &build_fock_closed(&h, &p, &j, &k, &basis),
+                        &p,
+                        options.p_tol,
+                    )
+                {
+                    let f0 = build_fock_closed(&h, &p, &j, &k, &basis);
+                    let (eps, c) = symmetric_eigen(&f0)?;
+                    let p_final = c.leading_columns_gram(n_occ, 2.0);
+                    let f_final = build_fock_closed(&h, &p_final, &j, &k, &basis);
+                    let electronic_ev = 0.5 * p_final.frobenius_dot(&add_matrix(&h, &f_final));
+                    let dipole = scale3(
+                        permanent_dipole_au(
+                            mol,
+                            params,
+                            &basis,
+                            &p_final,
+                            &ao_position_matrices(mol, params, &basis)?,
+                        )?,
+                        GROUND_DEBYE_PER_E_BOHR,
+                    );
+                    return Ok(ZindoResult {
+                        density: p_final.clone(),
+                        fock: f_final,
+                        fock_beta: None,
+                        mo_coeff: c,
+                        mo_coeff_beta: None,
+                        mo_energies_ev: eps,
+                        mo_energies_beta_ev: None,
+                        n_occ,
+                        n_alpha,
+                        n_beta,
+                        spin_density: None,
+                        unrestricted: false,
+                        electronic_ev,
+                        core_ev,
+                        total_ev: electronic_ev + core_ev,
+                        charges: charges(mol, params, &basis, &p_final)?,
+                        dipole_debye: dipole,
+                        dipole_magnitude_debye: norm3(dipole),
+                        iterations: iter,
+                        converged: true,
+                    });
+                }
             }
-        }
+            Err(XndoError::ScfNotConverged {
+                iterations: options.max_scf,
+                error: last_err,
+            })
+        };
+        // A closed shell can converge onto a saddle of the RHF energy: a
+        // transition-metal complex with near-degenerate d levels settles on
+        // the more symmetric of two solutions when the lower one breaks the
+        // symmetry of the start. Test the converged solution for an RHF ->
+        // RHF instability and, if there is one, reconverge from below it.
+        stable_lowest_solution(
+            vec![guess],
+            solve,
+            |r| r.total_ev,
+            |_| true,
+            |r| {
+                let fock = |p: &Matrix| -> Result<(Matrix, f64)> {
+                    let f = build_fock_closed(&h, p, &j, &k, &basis);
+                    let e = 0.5 * p.frobenius_dot(&add_matrix(&h, &f));
+                    Ok((f, e))
+                };
+                rhf_instability_escape(&r.density, n_occ, &fock)
+            },
+            false,
+        )
     } else {
         // One SCF per candidate start, keeping the lowest: an open shell's
         // unpaired electron is assigned by the *first* Fock matrix, which a guess
         // can order wrongly in a way converging harder never undoes. See
         // `scf_accel::open_shell_starts`.
-        let solve = |start: (Matrix, Matrix)| -> Result<ZindoResult> {
-            let (mut pa, mut pb) = start;
+        let solve = |start: OpenShellStart| -> Result<ZindoResult> {
+            let (mut pa, mut pb, mode) = start;
             let mut last_e = f64::INFINITY;
             let mut last_err = f64::INFINITY;
             // One accelerator for both spin channels, as on the RHF path above and
@@ -1096,38 +1591,44 @@ pub fn run_zindo_s(
             // ZINDO/S path was the one place the A-DIIS/CDIIS default did not apply.
             let mut accel = Accelerator::new_uhf(
                 basis.nao(),
-                options.accelerator,
+                mode,
                 options.adiis_switch,
                 options.scf_memory_mb,
             );
             for iter in 1..=options.max_scf {
                 let (fa, fb) = build_fock_uhf(&h, &pa, &pb, &j, &k, &basis);
                 let (fa_use, fb_use) = accel.step_uhf(fa, fb, &pa, &pb);
+                let fa_use = controls.fock_to_diagonalise(fa_use, &pa, 1.0, iter - 1);
+                let fb_use = controls.fock_to_diagonalise(fb_use, &pb, 1.0, iter - 1);
                 let (_, ca) = symmetric_eigen(&fa_use)?;
                 let (_, cb) = symmetric_eigen(&fb_use)?;
                 let pa_raw = ca.leading_columns_gram(n_alpha, 1.0);
                 let pb_raw = cb.leading_columns_gram(n_beta, 1.0);
-                let (pa_next, pb_next) = if accel.is_active() {
-                    (pa_raw, pb_raw)
-                } else {
-                    (
-                        damp_density(&pa_raw, &pa, damping),
-                        damp_density(&pb_raw, &pb, damping),
-                    )
-                };
+                let raw_err = pa_raw.rms_difference(&pa).max(pb_raw.rms_difference(&pb));
+                let pa_next = controls.damp(pa_raw, &pa);
+                let pb_next = controls.damp(pb_raw, &pb);
                 let (fa_next, fb_next) = build_fock_uhf(&h, &pa_next, &pb_next, &j, &k, &basis);
                 let total_next = add_matrix(&pa_next, &pb_next);
                 let e = 0.5
                     * (total_next.frobenius_dot(&h)
                         + pa_next.frobenius_dot(&fa_next)
                         + pb_next.frobenius_dot(&fb_next));
-                let p_err = pa_next.rms_difference(&pa).max(pb_next.rms_difference(&pb));
+                let p_err = raw_err;
                 let e_err = (e - last_e).abs();
                 pa = pa_next;
                 pb = pb_next;
                 last_e = e;
                 last_err = p_err;
-                if p_err < options.p_tol && e_err < options.e_tol_ev {
+                let consistent = |pa: &Matrix, pb: &Matrix| {
+                    let (fa, fb) = build_fock_uhf(&h, pa, pb, &j, &k, &basis);
+                    self_consistent(&fa, pa, options.p_tol)
+                        && self_consistent(&fb, pb, options.p_tol)
+                };
+                if !controls.penalty_active(iter - 1)
+                    && p_err < options.p_tol
+                    && e_err < options.e_tol_ev
+                    && consistent(&pa, &pb)
+                {
                     let (fa0, fb0) = build_fock_uhf(&h, &pa, &pb, &j, &k, &basis);
                     let (eps_a, ca) = symmetric_eigen(&fa0)?;
                     let (eps_b, cb) = symmetric_eigen(&fb0)?;
@@ -1148,7 +1649,7 @@ pub fn run_zindo_s(
                             &density,
                             &ao_position_matrices(mol, params, &basis)?,
                         )?,
-                        DEBYE_PER_E_BOHR,
+                        GROUND_DEBYE_PER_E_BOHR,
                     );
                     return Ok(ZindoResult {
                         density: density.clone(),
@@ -1179,17 +1680,48 @@ pub fn run_zindo_s(
                 error: last_err,
             })
         };
-        let uniform = uniform_valence_density(basis.nao(), &valence_shells(mol, params, &basis)?);
-        return lowest_solution(
-            open_shell_starts(&guess, &uniform, n_alpha, n_beta),
+        stable_lowest_solution(
+            open_shell_starts(
+                &guess,
+                &valence_shells(mol, params, &basis)?,
+                n_alpha,
+                n_beta,
+                &open_shell_accelerators(options.accelerator, options.open_shell_search),
+                options.open_shell_search,
+            ),
             solve,
             |r| r.total_ev,
-        );
+            |_| true,
+            |r| match r.spin_density.as_ref() {
+                Some(s) => {
+                    let mut pa = r.density.clone();
+                    let mut pb = r.density.clone();
+                    for ((a, b), s) in pa
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(pb.as_mut_slice().iter_mut())
+                        .zip(s.as_slice())
+                    {
+                        *a = 0.5 * (*a + s);
+                        *b = 0.5 * (*b - s);
+                    }
+                    let fock = |pa: &Matrix, pb: &Matrix| -> Result<(Matrix, Matrix, f64)> {
+                        let (fa, fb) = build_fock_uhf(&h, pa, pb, &j, &k, &basis);
+                        let pt = add_matrix(pa, pb);
+                        let e = 0.5
+                            * (pt.frobenius_dot(&h)
+                                + pa.frobenius_dot(&fa)
+                                + pb.frobenius_dot(&fb));
+                        Ok((fa, fb, e))
+                    };
+                    Ok(uhf_instability_escape(&pa, &pb, n_alpha, n_beta, &fock)?
+                        .map(|(pa, pb)| (pa, pb, options.accelerator)))
+                }
+                None => Ok(None),
+            },
+            options.open_shell_search == OpenShellSearch::Extended,
+        )
     }
-    Err(XndoError::ScfNotConverged {
-        iterations: options.max_scf,
-        error: last_err,
-    })
 }
 
 /// Analytic Cartesian RHF/UHF ground-state gradient in eV/Bohr.
@@ -1209,12 +1741,12 @@ pub(crate) fn analytic_ground_gradient(
         let ea = params.element(mol.atoms[ia].z)?;
         let oa = basis.atom_offset[ia];
         let na = basis.atom_norb[ia];
-        let pop_a = atom_population(&result.density, oa, na);
+        let pop_a = channel_populations(&result.density, oa, na);
         for ib in (ia + 1)..mol.atoms.len() {
             let eb = params.element(mol.atoms[ib].z)?;
             let ob = basis.atom_offset[ib];
             let nb = basis.atom_norb[ib];
-            let pop_b = atom_population(&result.density, ob, nb);
+            let pop_b = channel_populations(&result.density, ob, nb);
             let d = mol.atoms[ib].position - mol.atoms[ia].position;
             if d.norm() < 1.0e-12 {
                 return Err(XndoError::InvalidInput(
@@ -1223,26 +1755,26 @@ pub(crate) fn analytic_ground_gradient(
             }
             let dv = [Dual::var(d.x, 0), Dual::var(d.y, 1), Dual::var(d.z, 2)];
             let r_bohr = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-            let gamma = gamma1_g(ea.fg[11], eb.fg[11], r_bohr * ZINDO_AU2ANG);
-            let overlap = sp_overlap_block_g(ea, eb, dv);
+            let gamma = pair_gammas(ea, eb, r_bohr * ZINDO_AU2ANG);
+            let overlap = overlap_block_g(ea, eb, dv);
             let mut resonance = Dual::constant(0.0);
             for i in 0..na {
                 for j in 0..nb {
                     let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(j));
                     resonance =
-                        resonance + overlap[i][j] * (result.density[(oa + i, ob + j)] * beta);
+                        resonance + overlap[i * nb + j] * (result.density[(oa + i, ob + j)] * beta);
                 }
             }
             let exchange = match &spin {
-                Some((alpha, beta)) => exchange_weight_uhf(alpha, beta, oa, na, ob, nb),
-                None => exchange_weight_rhf(&result.density, oa, na, ob, nb),
+                Some((alpha, beta)) => exchange_channels_uhf(alpha, beta, oa, na, ob, nb),
+                None => exchange_channels_rhf(&result.density, oa, na, ob, nb),
             };
-            let core = gamma * (ea.core_charge * eb.core_charge);
-            let pair_derivative = pair_energy(
-                gamma,
+            let core = pair_core(ea, eb, &gamma);
+            let pair_derivative = pair_energy_channels(
+                &gamma,
                 core,
-                ea.core_charge,
-                eb.core_charge,
+                ea.channel_core(),
+                eb.channel_core(),
                 pop_a,
                 pop_b,
                 exchange,
@@ -1260,15 +1792,344 @@ pub(crate) fn analytic_ground_gradient(
     Ok((result, gradient))
 }
 
+/// AO populations of one atom by gamma channel: `[s/p, d]`.
+fn channel_populations(density: &Matrix, offset: usize, norb: usize) -> [f64; 2] {
+    let mut p = [0.0; 2];
+    for q in 0..norb {
+        p[zindo_channel(q)] += density[(offset + q, offset + q)];
+    }
+    p
+}
+
+/// RHF two-centre exchange weights `sum 0.5 P_mu_nu^2` by channel pair.
+fn exchange_channels_rhf(
+    density: &Matrix,
+    oa: usize,
+    na: usize,
+    ob: usize,
+    nb: usize,
+) -> [[f64; 2]; 2] {
+    let mut x = [[0.0; 2]; 2];
+    for i in 0..na {
+        for q in 0..nb {
+            let p = density[(oa + i, ob + q)];
+            x[zindo_channel(i)][zindo_channel(q)] += 0.5 * p * p;
+        }
+    }
+    x
+}
+
+/// UHF two-centre exchange weights `sum (Pa^2 + Pb^2)` by channel pair.
+fn exchange_channels_uhf(
+    alpha: &Matrix,
+    beta: &Matrix,
+    oa: usize,
+    na: usize,
+    ob: usize,
+    nb: usize,
+) -> [[f64; 2]; 2] {
+    let mut x = [[0.0; 2]; 2];
+    for i in 0..na {
+        for q in 0..nb {
+            let pa = alpha[(oa + i, ob + q)];
+            let pb = beta[(oa + i, ob + q)];
+            x[zindo_channel(i)][zindo_channel(q)] += pa * pa + pb * pb;
+        }
+    }
+    x
+}
+
+/// Geometry-dependent energy of one atom pair at a fixed density, summed over
+/// gamma channels: `sum_ab G_ab [(P_a - Zw_a)(P_b - Zw_b) - X_ab] + 2 res`,
+/// the channel-resolved form of `zdo_gradient::pair_energy` (the core-core term is
+/// passed once, as `core`).
+#[allow(clippy::too_many_arguments)]
+fn pair_energy_channels<S: Scalar>(
+    gamma: &[[S; 2]; 2],
+    core: S,
+    core_a: [f64; 2],
+    core_b: [f64; 2],
+    population_a: [f64; 2],
+    population_b: [f64; 2],
+    exchange: [[f64; 2]; 2],
+    resonance: S,
+) -> S {
+    let mut e = core + resonance * 2.0;
+    for a in 0..2 {
+        for b in 0..2 {
+            let weight = -core_b[b] * population_a[a] - core_a[a] * population_b[b]
+                + population_a[a] * population_b[b]
+                - exchange[a][b];
+            if weight != 0.0 {
+                e = e + gamma[a][b] * weight;
+            }
+        }
+    }
+    e
+}
+
+/// Everything about one atom pair that the derivative paths need, with the
+/// geometry dependence carried to second order.
 struct ZindoPairDerivatives {
     ia: usize,
     ib: usize,
-    gamma: Dual2,
-    overlap: [[Dual2; 4]; 4],
+    oa: usize,
+    ob: usize,
+    na: usize,
+    nb: usize,
+    /// Two-centre gammas by channel, `gamma[channel on A][channel on B]`.
+    gamma: [[Dual2; 2]; 2],
+    /// Resonance-weighted overlap, row-major `na x nb`.
+    overlap: Vec<Dual2>,
+    /// Averaged resonance parameter `(beta_mu + beta_nu) / 2`, row-major.
+    beta: Vec<f64>,
     core: Dual2,
-    exchange: f64,
-    population_a: f64,
-    population_b: f64,
+    core_a: [f64; 2],
+    core_b: [f64; 2],
+    exchange: [[f64; 2]; 2],
+    population_a: [f64; 2],
+    population_b: [f64; 2],
+}
+
+impl ZindoPairDerivatives {
+    fn new(
+        mol: &Molecule,
+        params: &ZindoParameters,
+        basis: &ZBasis,
+        (ia, ib): (usize, usize),
+        density: &Matrix,
+        exchange: [[f64; 2]; 2],
+    ) -> Result<Self> {
+        let ea = params.element(mol.atoms[ia].z)?;
+        let eb = params.element(mol.atoms[ib].z)?;
+        let (oa, ob) = (basis.atom_offset[ia], basis.atom_offset[ib]);
+        let (na, nb) = (basis.atom_norb[ia], basis.atom_norb[ib]);
+        let d = mol.atoms[ib].position - mol.atoms[ia].position;
+        let dv = [Dual2::var(d.x, 0), Dual2::var(d.y, 1), Dual2::var(d.z, 2)];
+        let r_bohr = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+        let gamma = pair_gammas(ea, eb, r_bohr * ZINDO_AU2ANG);
+        let overlap = overlap_block_g(ea, eb, dv);
+        let mut beta = Vec::with_capacity(na * nb);
+        for i in 0..na {
+            for q in 0..nb {
+                beta.push(0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q)));
+            }
+        }
+        Ok(Self {
+            ia,
+            ib,
+            oa,
+            ob,
+            na,
+            nb,
+            core: pair_core(ea, eb, &gamma),
+            gamma,
+            overlap,
+            beta,
+            core_a: ea.channel_core(),
+            core_b: eb.channel_core(),
+            exchange,
+            population_a: channel_populations(density, oa, na),
+            population_b: channel_populations(density, ob, nb),
+        })
+    }
+
+    #[inline]
+    fn gamma_ao(&self, i: usize, q: usize) -> &Dual2 {
+        &self.gamma[zindo_channel(i)][zindo_channel(q)]
+    }
+
+    /// Pair energy at the fixed density `density` (value, gradient, Hessian
+    /// with respect to the displacement `R_B - R_A`).
+    fn fixed_energy(&self, density: &Matrix) -> Dual2 {
+        let mut resonance = Dual2::constant(0.0);
+        for i in 0..self.na {
+            for q in 0..self.nb {
+                let k = i * self.nb + q;
+                resonance = resonance
+                    + self.overlap[k] * (density[(self.oa + i, self.ob + q)] * self.beta[k]);
+            }
+        }
+        pair_energy_channels(
+            &self.gamma,
+            self.core,
+            self.core_a,
+            self.core_b,
+            self.population_a,
+            self.population_b,
+            self.exchange,
+            resonance,
+        )
+    }
+
+    /// First-order skeleton Fock derivative of this pair, added into
+    /// `skeleton[coordinate]`. `exchange_density` and `exchange_scale` set the
+    /// two-centre exchange term: the total density and 1/2 for RHF, a spin
+    /// density and 1 for one UHF channel.
+    fn add_skeleton(
+        &self,
+        exchange_density: &Matrix,
+        exchange_scale: f64,
+        skeleton: &mut [Matrix],
+    ) {
+        for axis in 0..3 {
+            for &(atom, sign) in &[(self.ia, -1.0), (self.ib, 1.0)] {
+                let coordinate = 3 * atom + axis;
+                let out = &mut skeleton[coordinate];
+                for i in 0..self.na {
+                    let a = zindo_channel(i);
+                    let mut v = 0.0;
+                    for b in 0..2 {
+                        v += (self.population_b[b] - self.core_b[b]) * self.gamma[a][b].g[axis];
+                    }
+                    out[(self.oa + i, self.oa + i)] += sign * v;
+                }
+                for q in 0..self.nb {
+                    let b = zindo_channel(q);
+                    let mut v = 0.0;
+                    for a in 0..2 {
+                        v += (self.population_a[a] - self.core_a[a]) * self.gamma[a][b].g[axis];
+                    }
+                    out[(self.ob + q, self.ob + q)] += sign * v;
+                }
+                for i in 0..self.na {
+                    for q in 0..self.nb {
+                        let (mu, nu) = (self.oa + i, self.ob + q);
+                        let k = i * self.nb + q;
+                        let value = self.beta[k] * self.overlap[k].g[axis]
+                            - exchange_scale
+                                * exchange_density[(mu, nu)]
+                                * self.gamma_ao(i, q).g[axis];
+                        out[(mu, nu)] += sign * value;
+                        out[(nu, mu)] += sign * value;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `dJ/dx` of this pair (the two-centre Coulomb block); `dK/dx` is zero.
+    fn add_jk_derivative(&self, coordinate: usize, jx: &mut Matrix) {
+        let Some((axis, sign)) = pair_coordinate(self, coordinate) else {
+            return;
+        };
+        for i in 0..self.na {
+            for q in 0..self.nb {
+                let value = sign * self.gamma_ao(i, q).g[axis];
+                jx[(self.oa + i, self.ob + q)] = value;
+                jx[(self.ob + q, self.oa + i)] = value;
+            }
+        }
+    }
+
+    /// `d2J/dx dy` of this pair.
+    fn add_jk_second_derivative(&self, coordinate_x: usize, coordinate_y: usize, jxy: &mut Matrix) {
+        let (Some((axis_x, sign_x)), Some((axis_y, sign_y))) = (
+            pair_coordinate(self, coordinate_x),
+            pair_coordinate(self, coordinate_y),
+        ) else {
+            return;
+        };
+        for i in 0..self.na {
+            for q in 0..self.nb {
+                let value = sign_x * sign_y * self.gamma_ao(i, q).h[axis_x][axis_y];
+                jxy[(self.oa + i, self.ob + q)] = value;
+                jxy[(self.ob + q, self.oa + i)] = value;
+            }
+        }
+    }
+
+    /// Response contribution of this pair to Hessian row `3 atom + axis`,
+    /// column `coordinate`: `sum_ab dG_ab/daxis dW_ab + 2 sum dP beta dS/daxis`.
+    fn response_term(&self, dpt: &Matrix, dexchange: [[f64; 2]; 2], axis: usize) -> f64 {
+        let dpa = channel_populations(dpt, self.oa, self.na);
+        let dpb = channel_populations(dpt, self.ob, self.nb);
+        let mut value = 0.0;
+        for a in 0..2 {
+            for b in 0..2 {
+                let dweight = -self.core_b[b] * dpa[a] - self.core_a[a] * dpb[b]
+                    + dpa[a] * self.population_b[b]
+                    + self.population_a[a] * dpb[b]
+                    - dexchange[a][b];
+                value += self.gamma[a][b].g[axis] * dweight;
+            }
+        }
+        for i in 0..self.na {
+            for q in 0..self.nb {
+                let k = i * self.nb + q;
+                value +=
+                    2.0 * dpt[(self.oa + i, self.ob + q)] * self.beta[k] * self.overlap[k].g[axis];
+            }
+        }
+        value
+    }
+
+    /// Second-order known (non-response) Fock derivative of this pair, added
+    /// into `out`. `dpt_*` are total response densities; `spin`, `dspin_*`
+    /// and `exchange_scale` play the roles they play in [`Self::add_skeleton`].
+    #[allow(clippy::too_many_arguments)]
+    fn add_known_fock_second(
+        &self,
+        coordinate_x: usize,
+        coordinate_y: usize,
+        dpt_x: &Matrix,
+        dpt_y: &Matrix,
+        spin: &Matrix,
+        dspin_x: &Matrix,
+        dspin_y: &Matrix,
+        exchange_scale: f64,
+        out: &mut Matrix,
+    ) {
+        let x = pair_coordinate(self, coordinate_x);
+        let y = pair_coordinate(self, coordinate_y);
+        let dg = |g: &Dual2, c: Option<(usize, f64)>| {
+            c.map(|(axis, sign)| sign * g.g[axis]).unwrap_or(0.0)
+        };
+        let dgxy = |g: &Dual2| match (x, y) {
+            (Some((ax, sx)), Some((ay, sy))) => sx * sy * g.h[ax][ay],
+            _ => 0.0,
+        };
+        let dpa_x = channel_populations(dpt_x, self.oa, self.na);
+        let dpb_x = channel_populations(dpt_x, self.ob, self.nb);
+        let dpa_y = channel_populations(dpt_y, self.oa, self.na);
+        let dpb_y = channel_populations(dpt_y, self.ob, self.nb);
+        for i in 0..self.na {
+            let a = zindo_channel(i);
+            let mut v = 0.0;
+            for b in 0..2 {
+                let g = &self.gamma[a][b];
+                v += (self.population_b[b] - self.core_b[b]) * dgxy(g)
+                    + dpb_y[b] * dg(g, x)
+                    + dpb_x[b] * dg(g, y);
+            }
+            out[(self.oa + i, self.oa + i)] += v;
+        }
+        for q in 0..self.nb {
+            let b = zindo_channel(q);
+            let mut v = 0.0;
+            for a in 0..2 {
+                let g = &self.gamma[a][b];
+                v += (self.population_a[a] - self.core_a[a]) * dgxy(g)
+                    + dpa_y[a] * dg(g, x)
+                    + dpa_x[a] * dg(g, y);
+            }
+            out[(self.ob + q, self.ob + q)] += v;
+        }
+        for i in 0..self.na {
+            for q in 0..self.nb {
+                let (mu, nu) = (self.oa + i, self.ob + q);
+                let k = i * self.nb + q;
+                let g = self.gamma_ao(i, q);
+                let value = self.beta[k] * dgxy(&self.overlap[k])
+                    - exchange_scale
+                        * (spin[(mu, nu)] * dgxy(g)
+                            + dspin_y[(mu, nu)] * dg(g, x)
+                            + dspin_x[(mu, nu)] * dg(g, y));
+                out[(mu, nu)] += value;
+                out[(nu, mu)] += value;
+            }
+        }
+    }
 }
 
 struct ZindoResponseData {
@@ -1313,67 +2174,20 @@ fn zindo_uhf_response_data(
         .collect::<Vec<_>>();
     let mut pairs = Vec::new();
     for ia in 0..mol.atoms.len() {
-        let ea = params.element(mol.atoms[ia].z)?;
-        let oa = basis.atom_offset[ia];
-        let na = basis.atom_norb[ia];
-        let population_a = atom_population(&ground.density, oa, na);
         for ib in (ia + 1)..mol.atoms.len() {
-            let eb = params.element(mol.atoms[ib].z)?;
-            let ob = basis.atom_offset[ib];
-            let nb = basis.atom_norb[ib];
-            let population_b = atom_population(&ground.density, ob, nb);
-            let displacement = mol.atoms[ib].position - mol.atoms[ia].position;
-            let coordinates = [
-                Dual2::var(displacement.x, 0),
-                Dual2::var(displacement.y, 1),
-                Dual2::var(displacement.z, 2),
-            ];
-            let distance = (coordinates[0] * coordinates[0]
-                + coordinates[1] * coordinates[1]
-                + coordinates[2] * coordinates[2])
-                .sqrt();
-            let gamma = gamma1_g(ea.fg[11], eb.fg[11], distance * ZINDO_AU2ANG);
-            let overlap = sp_overlap_block_g(ea, eb, coordinates);
-            for axis in 0..3 {
-                let dg = gamma.g[axis];
-                for &(atom, sign) in &[(ia, -1.0), (ib, 1.0)] {
-                    let coordinate = 3 * atom + axis;
-                    for i in 0..na {
-                        let value = sign * (-eb.core_charge + population_b) * dg;
-                        skeleton_alpha[coordinate][(oa + i, oa + i)] += value;
-                        skeleton_beta[coordinate][(oa + i, oa + i)] += value;
-                    }
-                    for q in 0..nb {
-                        let value = sign * (-ea.core_charge + population_a) * dg;
-                        skeleton_alpha[coordinate][(ob + q, ob + q)] += value;
-                        skeleton_beta[coordinate][(ob + q, ob + q)] += value;
-                    }
-                    for i in 0..na {
-                        for q in 0..nb {
-                            let mu = oa + i;
-                            let nu = ob + q;
-                            let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                            let resonance = beta * overlap[i][q].g[axis];
-                            let alpha = resonance - density_alpha[(mu, nu)] * dg;
-                            let beta_spin = resonance - density_beta[(mu, nu)] * dg;
-                            skeleton_alpha[coordinate][(mu, nu)] += sign * alpha;
-                            skeleton_alpha[coordinate][(nu, mu)] += sign * alpha;
-                            skeleton_beta[coordinate][(mu, nu)] += sign * beta_spin;
-                            skeleton_beta[coordinate][(nu, mu)] += sign * beta_spin;
-                        }
-                    }
-                }
-            }
-            pairs.push(ZindoPairDerivatives {
-                ia,
-                ib,
-                gamma,
-                overlap,
-                core: gamma * (ea.core_charge * eb.core_charge),
-                exchange: exchange_weight_uhf(&density_alpha, &density_beta, oa, na, ob, nb),
-                population_a,
-                population_b,
-            });
+            let (oa, na) = (basis.atom_offset[ia], basis.atom_norb[ia]);
+            let (ob, nb) = (basis.atom_offset[ib], basis.atom_norb[ib]);
+            let pair = ZindoPairDerivatives::new(
+                mol,
+                params,
+                &basis,
+                (ia, ib),
+                &ground.density,
+                exchange_channels_uhf(&density_alpha, &density_beta, oa, na, ob, nb),
+            )?;
+            pair.add_skeleton(&density_alpha, 1.0, &mut skeleton_alpha);
+            pair.add_skeleton(&density_beta, 1.0, &mut skeleton_beta);
+            pairs.push(pair);
         }
     }
     let coefficients_beta = ground
@@ -1419,53 +2233,19 @@ fn zindo_response_data(
         .collect::<Vec<_>>();
     let mut pairs = Vec::new();
     for ia in 0..mol.atoms.len() {
-        let ea = params.element(mol.atoms[ia].z)?;
-        let oa = basis.atom_offset[ia];
-        let na = basis.atom_norb[ia];
-        let pop_a = atom_population(&ground.density, oa, na);
         for ib in (ia + 1)..mol.atoms.len() {
-            let eb = params.element(mol.atoms[ib].z)?;
-            let ob = basis.atom_offset[ib];
-            let nb = basis.atom_norb[ib];
-            let pop_b = atom_population(&ground.density, ob, nb);
-            let d = mol.atoms[ib].position - mol.atoms[ia].position;
-            let dv = [Dual2::var(d.x, 0), Dual2::var(d.y, 1), Dual2::var(d.z, 2)];
-            let r_bohr = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-            let gamma = gamma1_g(ea.fg[11], eb.fg[11], r_bohr * ZINDO_AU2ANG);
-            let overlap = sp_overlap_block_g(ea, eb, dv);
-            for axis in 0..3 {
-                let dg = gamma.g[axis];
-                for &(atom, sign) in &[(ia, -1.0), (ib, 1.0)] {
-                    let coord = 3 * atom + axis;
-                    for i in 0..na {
-                        skeleton[coord][(oa + i, oa + i)] += sign * (-eb.core_charge + pop_b) * dg;
-                    }
-                    for j in 0..nb {
-                        skeleton[coord][(ob + j, ob + j)] += sign * (-ea.core_charge + pop_a) * dg;
-                    }
-                    for i in 0..na {
-                        for j in 0..nb {
-                            let mu = oa + i;
-                            let nu = ob + j;
-                            let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(j));
-                            let value =
-                                beta * overlap[i][j].g[axis] - 0.5 * ground.density[(mu, nu)] * dg;
-                            skeleton[coord][(mu, nu)] += sign * value;
-                            skeleton[coord][(nu, mu)] += sign * value;
-                        }
-                    }
-                }
-            }
-            pairs.push(ZindoPairDerivatives {
-                ia,
-                ib,
-                gamma,
-                overlap,
-                core: gamma * (ea.core_charge * eb.core_charge),
-                exchange: exchange_weight_rhf(&ground.density, oa, na, ob, nb),
-                population_a: pop_a,
-                population_b: pop_b,
-            });
+            let (oa, na) = (basis.atom_offset[ia], basis.atom_norb[ia]);
+            let (ob, nb) = (basis.atom_offset[ib], basis.atom_norb[ib]);
+            let pair = ZindoPairDerivatives::new(
+                mol,
+                params,
+                &basis,
+                (ia, ib),
+                &ground.density,
+                exchange_channels_rhf(&ground.density, oa, na, ob, nb),
+            )?;
+            pair.add_skeleton(&ground.density, 0.5, &mut skeleton);
+            pairs.push(pair);
         }
     }
     let responses = solve_rhf_responses(
@@ -1495,27 +2275,36 @@ fn pair_coordinate(pair: &ZindoPairDerivatives, coordinate: usize) -> Option<(us
 }
 
 fn zindo_jk_derivative(data: &ZindoResponseData, coordinate: usize) -> (Matrix, Matrix) {
-    let mut jx = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    let kx = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    for pair in &data.pairs {
-        let Some((axis, sign)) = pair_coordinate(pair, coordinate) else {
-            continue;
-        };
-        let value = sign * pair.gamma.g[axis];
-        let oa = data.basis.atom_offset[pair.ia];
-        let ob = data.basis.atom_offset[pair.ib];
-        for i in 0..data.basis.atom_norb[pair.ia] {
-            for q in 0..data.basis.atom_norb[pair.ib] {
-                let mu = oa + i;
-                let nu = ob + q;
-                jx[(mu, nu)] = value;
-                jx[(nu, mu)] = value;
-            }
-        }
+    pairs_jk_derivative(&data.pairs, data.basis.nao(), coordinate)
+}
+
+/// `dJ/dx` from every pair; `dK/dx` is zero because the exchange integral
+/// `(mu nu|mu nu)` is one-centre only, and one-centre integrals do not depend
+/// on geometry.
+fn pairs_jk_derivative(
+    pairs: &[ZindoPairDerivatives],
+    nao: usize,
+    coordinate: usize,
+) -> (Matrix, Matrix) {
+    let mut jx = Matrix::zeros(nao, nao);
+    for pair in pairs {
+        pair.add_jk_derivative(coordinate, &mut jx);
     }
-    // kx stays zero everywhere: the exchange integral (mu nu|mu nu) is
-    // one-centre only, and one-centre integrals do not depend on geometry.
-    (jx, kx)
+    (jx, Matrix::zeros(nao, nao))
+}
+
+/// `d2J/dx dy` from every pair; `d2K` is zero (see [`pairs_jk_derivative`]).
+fn pairs_jk_second_derivative(
+    pairs: &[ZindoPairDerivatives],
+    nao: usize,
+    coordinate_x: usize,
+    coordinate_y: usize,
+) -> (Matrix, Matrix) {
+    let mut jxy = Matrix::zeros(nao, nao);
+    for pair in pairs {
+        pair.add_jk_second_derivative(coordinate_x, coordinate_y, &mut jxy);
+    }
+    (jxy, Matrix::zeros(nao, nao))
 }
 
 fn zindo_jk_second_derivative(
@@ -1523,34 +2312,10 @@ fn zindo_jk_second_derivative(
     coordinate_x: usize,
     coordinate_y: usize,
 ) -> (Matrix, Matrix) {
-    let mut jxy = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    let kxy = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    for pair in &data.pairs {
-        let (Some((axis_x, sign_x)), Some((axis_y, sign_y))) = (
-            pair_coordinate(pair, coordinate_x),
-            pair_coordinate(pair, coordinate_y),
-        ) else {
-            continue;
-        };
-        let value = sign_x * sign_y * pair.gamma.h[axis_x][axis_y];
-        let oa = data.basis.atom_offset[pair.ia];
-        let ob = data.basis.atom_offset[pair.ib];
-        for i in 0..data.basis.atom_norb[pair.ia] {
-            for q in 0..data.basis.atom_norb[pair.ib] {
-                let mu = oa + i;
-                let nu = ob + q;
-                jxy[(mu, nu)] = value;
-                jxy[(nu, mu)] = value;
-            }
-        }
-    }
-    // kxy stays zero: see zindo_jk_derivative.
-    (jxy, kxy)
+    pairs_jk_second_derivative(&data.pairs, data.basis.nao(), coordinate_x, coordinate_y)
 }
 
 fn zindo_known_fock_second(
-    mol: &Molecule,
-    params: &ZindoParameters,
     ground: &ZindoResult,
     data: &ZindoResponseData,
     coordinate_x: usize,
@@ -1561,59 +2326,22 @@ fn zindo_known_fock_second(
     let dpy = &data.responses[coordinate_y].density;
     let mut fxy = Matrix::zeros(basis.nao(), basis.nao());
     for pair in &data.pairs {
-        let ea = params.element(mol.atoms[pair.ia].z)?;
-        let eb = params.element(mol.atoms[pair.ib].z)?;
-        let oa = basis.atom_offset[pair.ia];
-        let ob = basis.atom_offset[pair.ib];
-        let na = basis.atom_norb[pair.ia];
-        let nb = basis.atom_norb[pair.ib];
-        let x = pair_coordinate(pair, coordinate_x);
-        let y = pair_coordinate(pair, coordinate_y);
-        let dgx = x
-            .map(|(axis, sign)| sign * pair.gamma.g[axis])
-            .unwrap_or(0.0);
-        let dgy = y
-            .map(|(axis, sign)| sign * pair.gamma.g[axis])
-            .unwrap_or(0.0);
-        let dgxy = match (x, y) {
-            (Some((ax, sx)), Some((ay, sy))) => sx * sy * pair.gamma.h[ax][ay],
-            _ => 0.0,
-        };
-        let dpop_ax = atom_population(dpx, oa, na);
-        let dpop_bx = atom_population(dpx, ob, nb);
-        let dpop_ay = atom_population(dpy, oa, na);
-        let dpop_by = atom_population(dpy, ob, nb);
-        for i in 0..na {
-            fxy[(oa + i, oa + i)] +=
-                (-eb.core_charge + pair.population_b) * dgxy + dpop_by * dgx + dpop_bx * dgy;
-        }
-        for q in 0..nb {
-            fxy[(ob + q, ob + q)] +=
-                (-ea.core_charge + pair.population_a) * dgxy + dpop_ay * dgx + dpop_ax * dgy;
-        }
-        for i in 0..na {
-            for q in 0..nb {
-                let mu = oa + i;
-                let nu = ob + q;
-                let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                let dsxy = match (x, y) {
-                    (Some((ax, sx)), Some((ay, sy))) => sx * sy * pair.overlap[i][q].h[ax][ay],
-                    _ => 0.0,
-                };
-                let value = beta * dsxy
-                    - 0.5 * ground.density[(mu, nu)] * dgxy
-                    - 0.5 * (dpy[(mu, nu)] * dgx + dpx[(mu, nu)] * dgy);
-                fxy[(mu, nu)] += value;
-                fxy[(nu, mu)] += value;
-            }
-        }
+        pair.add_known_fock_second(
+            coordinate_x,
+            coordinate_y,
+            dpx,
+            dpy,
+            &ground.density,
+            dpx,
+            dpy,
+            0.5,
+            &mut fxy,
+        );
     }
     Ok(fxy)
 }
 
 fn zindo_known_fock_second_uhf(
-    mol: &Molecule,
-    params: &ZindoParameters,
     data: &ZindoUhfResponseData,
     coordinate_x: usize,
     coordinate_y: usize,
@@ -1626,67 +2354,28 @@ fn zindo_known_fock_second_uhf(
     let mut alpha = Matrix::zeros(basis.nao(), basis.nao());
     let mut beta_spin = Matrix::zeros(basis.nao(), basis.nao());
     for pair in &data.pairs {
-        let ea = params.element(mol.atoms[pair.ia].z)?;
-        let eb = params.element(mol.atoms[pair.ib].z)?;
-        let oa = basis.atom_offset[pair.ia];
-        let ob = basis.atom_offset[pair.ib];
-        let na = basis.atom_norb[pair.ia];
-        let nb = basis.atom_norb[pair.ib];
-        let x = pair_coordinate(pair, coordinate_x);
-        let y = pair_coordinate(pair, coordinate_y);
-        let dgx = x
-            .map(|(axis, sign)| sign * pair.gamma.g[axis])
-            .unwrap_or(0.0);
-        let dgy = y
-            .map(|(axis, sign)| sign * pair.gamma.g[axis])
-            .unwrap_or(0.0);
-        let dgxy = match (x, y) {
-            (Some((axis_x, sign_x)), Some((axis_y, sign_y))) => {
-                sign_x * sign_y * pair.gamma.h[axis_x][axis_y]
-            }
-            _ => 0.0,
-        };
-        let dpop_ax = atom_population(&dpt_x, oa, na);
-        let dpop_bx = atom_population(&dpt_x, ob, nb);
-        let dpop_ay = atom_population(&dpt_y, oa, na);
-        let dpop_by = atom_population(&dpt_y, ob, nb);
-        for i in 0..na {
-            let value =
-                (-eb.core_charge + pair.population_b) * dgxy + dpop_by * dgx + dpop_bx * dgy;
-            alpha[(oa + i, oa + i)] += value;
-            beta_spin[(oa + i, oa + i)] += value;
-        }
-        for q in 0..nb {
-            let value =
-                (-ea.core_charge + pair.population_a) * dgxy + dpop_ay * dgx + dpop_ax * dgy;
-            alpha[(ob + q, ob + q)] += value;
-            beta_spin[(ob + q, ob + q)] += value;
-        }
-        for i in 0..na {
-            for q in 0..nb {
-                let mu = oa + i;
-                let nu = ob + q;
-                let resonance = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                let dsxy = match (x, y) {
-                    (Some((axis_x, sign_x)), Some((axis_y, sign_y))) => {
-                        sign_x * sign_y * pair.overlap[i][q].h[axis_x][axis_y]
-                    }
-                    _ => 0.0,
-                };
-                let alpha_value = resonance * dsxy
-                    - data.density_alpha[(mu, nu)] * dgxy
-                    - response_y.density_alpha[(mu, nu)] * dgx
-                    - response_x.density_alpha[(mu, nu)] * dgy;
-                let beta_value = resonance * dsxy
-                    - data.density_beta[(mu, nu)] * dgxy
-                    - response_y.density_beta[(mu, nu)] * dgx
-                    - response_x.density_beta[(mu, nu)] * dgy;
-                alpha[(mu, nu)] += alpha_value;
-                alpha[(nu, mu)] += alpha_value;
-                beta_spin[(mu, nu)] += beta_value;
-                beta_spin[(nu, mu)] += beta_value;
-            }
-        }
+        pair.add_known_fock_second(
+            coordinate_x,
+            coordinate_y,
+            &dpt_x,
+            &dpt_y,
+            &data.density_alpha,
+            &response_x.density_alpha,
+            &response_y.density_alpha,
+            1.0,
+            &mut alpha,
+        );
+        pair.add_known_fock_second(
+            coordinate_x,
+            coordinate_y,
+            &dpt_x,
+            &dpt_y,
+            &data.density_beta,
+            &response_x.density_beta,
+            &response_y.density_beta,
+            1.0,
+            &mut beta_spin,
+        );
     }
     Ok((alpha, beta_spin))
 }
@@ -1696,191 +2385,61 @@ fn analytic_ground_hessian_uhf(
     params: &ZindoParameters,
     ground: ZindoResult,
 ) -> Result<(ZindoResult, Vec<Vec3>, Matrix)> {
-    if mol.atoms.len() == 2 {
-        return Err(XndoError::LinearAlgebra(
-            "an open-shell diatomic state-specific UHF Hessian is not unique on a degenerate electronic surface; use a specified state-averaged or diabatic model"
-                .into(),
-        ));
-    }
-    let basis = ZBasis::build(mol, params)?;
-    let (j0, k0, _) = build_jk(mol, params, &basis)?;
+    let data = zindo_uhf_response_data(mol, params, &ground)?;
+    let (pa, pb) = (&data.density_alpha, &data.density_beta);
     let ncoord = 3 * mol.atoms.len();
-    let nao = basis.nao();
-    let zero = Matrix::zeros(nao, nao);
-    let spin_density = ground
-        .spin_density
-        .as_ref()
-        .expect("UHF ZINDO/S spin density");
-    let (pa, pb) = spin_densities(&ground.density, spin_density);
-    let mut skeleton_a = (0..ncoord)
-        .map(|_| Matrix::zeros(nao, nao))
-        .collect::<Vec<_>>();
-    let mut skeleton_b = (0..ncoord)
-        .map(|_| Matrix::zeros(nao, nao))
-        .collect::<Vec<_>>();
-    let mut pairs = Vec::new();
-    for ia in 0..mol.atoms.len() {
-        let ea = params.element(mol.atoms[ia].z)?;
-        let oa = basis.atom_offset[ia];
-        let na = basis.atom_norb[ia];
-        let pop_a = atom_population(&ground.density, oa, na);
-        for ib in (ia + 1)..mol.atoms.len() {
-            let eb = params.element(mol.atoms[ib].z)?;
-            let ob = basis.atom_offset[ib];
-            let nb = basis.atom_norb[ib];
-            let pop_b = atom_population(&ground.density, ob, nb);
-            let displacement = mol.atoms[ib].position - mol.atoms[ia].position;
-            let coordinates = [
-                Dual2::var(displacement.x, 0),
-                Dual2::var(displacement.y, 1),
-                Dual2::var(displacement.z, 2),
-            ];
-            let distance = (coordinates[0] * coordinates[0]
-                + coordinates[1] * coordinates[1]
-                + coordinates[2] * coordinates[2])
-                .sqrt();
-            let gamma = gamma1_g(ea.fg[11], eb.fg[11], distance * ZINDO_AU2ANG);
-            let overlap = sp_overlap_block_g(ea, eb, coordinates);
-            for axis in 0..3 {
-                let dg = gamma.g[axis];
-                for &(atom, sign) in &[(ia, -1.0), (ib, 1.0)] {
-                    let coordinate = 3 * atom + axis;
-                    for i in 0..na {
-                        let value = sign * (-eb.core_charge + pop_b) * dg;
-                        skeleton_a[coordinate][(oa + i, oa + i)] += value;
-                        skeleton_b[coordinate][(oa + i, oa + i)] += value;
-                    }
-                    for q in 0..nb {
-                        let value = sign * (-ea.core_charge + pop_a) * dg;
-                        skeleton_a[coordinate][(ob + q, ob + q)] += value;
-                        skeleton_b[coordinate][(ob + q, ob + q)] += value;
-                    }
-                    for i in 0..na {
-                        for q in 0..nb {
-                            let mu = oa + i;
-                            let nu = ob + q;
-                            let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                            let resonance = beta * overlap[i][q].g[axis];
-                            let alpha = resonance - pa[(mu, nu)] * dg;
-                            let beta_spin = resonance - pb[(mu, nu)] * dg;
-                            skeleton_a[coordinate][(mu, nu)] += sign * alpha;
-                            skeleton_a[coordinate][(nu, mu)] += sign * alpha;
-                            skeleton_b[coordinate][(mu, nu)] += sign * beta_spin;
-                            skeleton_b[coordinate][(nu, mu)] += sign * beta_spin;
-                        }
-                    }
-                }
-            }
-            pairs.push(ZindoPairDerivatives {
-                ia,
-                ib,
-                gamma,
-                overlap,
-                core: gamma * (ea.core_charge * eb.core_charge),
-                exchange: exchange_weight_uhf(&pa, &pb, oa, na, ob, nb),
-                population_a: pop_a,
-                population_b: pop_b,
-            });
-        }
-    }
-    let cb = ground
-        .mo_coeff_beta
-        .as_ref()
-        .expect("UHF beta coefficients");
-    let eps_b = ground
-        .mo_energies_beta_ev
-        .as_ref()
-        .expect("UHF beta orbital energies");
-    let responses = solve_uhf_responses(
-        &ground.mo_coeff,
-        cb,
-        &ground.mo_energies_ev,
-        eps_b,
-        ground.n_alpha,
-        ground.n_beta,
-        &skeleton_a,
-        &skeleton_b,
-        |dpa, dpb| Ok(build_fock_uhf(&zero, dpa, dpb, &j0, &k0, &basis)),
-    )?;
     let mut gradient = vec![Vec3::zero(); mol.atoms.len()];
     let mut hessian = Matrix::zeros(ncoord, ncoord);
-    for pair in &pairs {
-        let ea = params.element(mol.atoms[pair.ia].z)?;
-        let eb = params.element(mol.atoms[pair.ib].z)?;
-        let oa = basis.atom_offset[pair.ia];
-        let ob = basis.atom_offset[pair.ib];
-        let na = basis.atom_norb[pair.ia];
-        let nb = basis.atom_norb[pair.ib];
-        let mut resonance = Dual2::constant(0.0);
-        for i in 0..na {
-            for q in 0..nb {
-                let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                resonance =
-                    resonance + pair.overlap[i][q] * (ground.density[(oa + i, ob + q)] * beta);
-            }
-        }
-        let fixed = pair_energy(
-            pair.gamma,
-            pair.core,
-            ea.core_charge,
-            eb.core_charge,
-            pair.population_a,
-            pair.population_b,
-            pair.exchange,
-            resonance,
-        );
+    for pair in &data.pairs {
+        let fixed = pair.fixed_energy(&ground.density);
         let pair_gradient = Vec3::new(fixed.g[0], fixed.g[1], fixed.g[2]);
         gradient[pair.ia] -= pair_gradient;
         gradient[pair.ib] += pair_gradient;
-        for row_axis in 0..3 {
-            for column_axis in 0..3 {
-                for &(row_atom, row_sign) in &[(pair.ia, -1.0), (pair.ib, 1.0)] {
-                    for &(column_atom, column_sign) in &[(pair.ia, -1.0), (pair.ib, 1.0)] {
-                        hessian[(3 * row_atom + row_axis, 3 * column_atom + column_axis)] +=
-                            row_sign * column_sign * fixed.h[row_axis][column_axis];
-                    }
-                }
-            }
-        }
-        for (coordinate, response) in responses.iter().enumerate() {
+        add_pair_fixed_hessian(&mut hessian, pair, &fixed);
+        for (coordinate, response) in data.responses.iter().enumerate() {
             let dpt = add_matrix(&response.density_alpha, &response.density_beta);
-            let dpop_a = atom_population(&dpt, oa, na);
-            let dpop_b = atom_population(&dpt, ob, nb);
-            let mut dexchange = 0.0;
-            for i in 0..na {
-                for q in 0..nb {
-                    let mu = oa + i;
-                    let nu = ob + q;
-                    dexchange += 2.0
+            let mut dexchange = [[0.0; 2]; 2];
+            for i in 0..pair.na {
+                for q in 0..pair.nb {
+                    let (mu, nu) = (pair.oa + i, pair.ob + q);
+                    dexchange[zindo_channel(i)][zindo_channel(q)] += 2.0
                         * (pa[(mu, nu)] * response.density_alpha[(mu, nu)]
                             + pb[(mu, nu)] * response.density_beta[(mu, nu)]);
                 }
             }
-            let dweight = -eb.core_charge * dpop_a - ea.core_charge * dpop_b
-                + dpop_a * pair.population_b
-                + pair.population_a * dpop_b
-                - dexchange;
             for axis in 0..3 {
-                let mut value = pair.gamma.g[axis] * dweight;
-                for i in 0..na {
-                    for q in 0..nb {
-                        let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                        value += 2.0 * dpt[(oa + i, ob + q)] * beta * pair.overlap[i][q].g[axis];
-                    }
-                }
+                let value = pair.response_term(&dpt, dexchange, axis);
                 hessian[(3 * pair.ia + axis, coordinate)] -= value;
                 hessian[(3 * pair.ib + axis, coordinate)] += value;
             }
         }
     }
-    for row in 0..ncoord {
+    symmetrize(&mut hessian);
+    Ok((ground, gradient, hessian))
+}
+
+/// Add the fixed-density second derivative of one pair energy to `hessian`.
+fn add_pair_fixed_hessian(hessian: &mut Matrix, pair: &ZindoPairDerivatives, fixed: &Dual2) {
+    for row_axis in 0..3 {
+        for column_axis in 0..3 {
+            for &(row_atom, row_sign) in &[(pair.ia, -1.0), (pair.ib, 1.0)] {
+                for &(column_atom, column_sign) in &[(pair.ia, -1.0), (pair.ib, 1.0)] {
+                    hessian[(3 * row_atom + row_axis, 3 * column_atom + column_axis)] +=
+                        row_sign * column_sign * fixed.h[row_axis][column_axis];
+                }
+            }
+        }
+    }
+}
+
+fn symmetrize(hessian: &mut Matrix) {
+    for row in 0..hessian.rows {
         for column in 0..row {
             let value = 0.5 * (hessian[(row, column)] + hessian[(column, row)]);
             hessian[(row, column)] = value;
             hessian[(column, row)] = value;
         }
     }
-    Ok((ground, gradient, hessian))
 }
 
 /// Fully analytic Cartesian ZINDO/S RHF/UHF ground-state Hessian in eV/Bohr^2.
@@ -1894,85 +2453,33 @@ pub fn analytic_ground_hessian(
         return analytic_ground_hessian_uhf(mol, params, ground);
     }
     let response_data = zindo_response_data(mol, params, &ground)?;
-    let basis = &response_data.basis;
     let ncoord = 3 * mol.atoms.len();
     let mut gradient = vec![Vec3::zero(); mol.atoms.len()];
     let mut hessian = Matrix::zeros(ncoord, ncoord);
-    for pair_data in &response_data.pairs {
-        let ea = params.element(mol.atoms[pair_data.ia].z)?;
-        let eb = params.element(mol.atoms[pair_data.ib].z)?;
-        let oa = basis.atom_offset[pair_data.ia];
-        let ob = basis.atom_offset[pair_data.ib];
-        let na = basis.atom_norb[pair_data.ia];
-        let nb = basis.atom_norb[pair_data.ib];
-        let mut resonance = Dual2::constant(0.0);
-        for i in 0..na {
-            for j in 0..nb {
-                let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(j));
-                resonance =
-                    resonance + pair_data.overlap[i][j] * (ground.density[(oa + i, ob + j)] * beta);
-            }
-        }
-        let fixed = pair_energy(
-            pair_data.gamma,
-            pair_data.core,
-            ea.core_charge,
-            eb.core_charge,
-            pair_data.population_a,
-            pair_data.population_b,
-            pair_data.exchange,
-            resonance,
-        );
+    for pair in &response_data.pairs {
+        let fixed = pair.fixed_energy(&ground.density);
         let gpair = Vec3::new(fixed.g[0], fixed.g[1], fixed.g[2]);
-        gradient[pair_data.ia] -= gpair;
-        gradient[pair_data.ib] += gpair;
-        for q in 0..3 {
-            for r in 0..3 {
-                for &(row_atom, row_sign) in &[(pair_data.ia, -1.0), (pair_data.ib, 1.0)] {
-                    for &(col_atom, col_sign) in &[(pair_data.ia, -1.0), (pair_data.ib, 1.0)] {
-                        hessian[(3 * row_atom + q, 3 * col_atom + r)] +=
-                            row_sign * col_sign * fixed.h[q][r];
-                    }
-                }
-            }
-        }
+        gradient[pair.ia] -= gpair;
+        gradient[pair.ib] += gpair;
+        add_pair_fixed_hessian(&mut hessian, pair, &fixed);
         for (coord, response) in response_data.responses.iter().enumerate() {
             let dpt = &response.density;
-            let dpop_a = atom_population(dpt, oa, na);
-            let dpop_b = atom_population(dpt, ob, nb);
-            let mut dexchange = 0.0;
-            for i in 0..na {
-                for j in 0..nb {
-                    let mu = oa + i;
-                    let nu = ob + j;
-                    dexchange += ground.density[(mu, nu)] * dpt[(mu, nu)];
+            let mut dexchange = [[0.0; 2]; 2];
+            for i in 0..pair.na {
+                for q in 0..pair.nb {
+                    let (mu, nu) = (pair.oa + i, pair.ob + q);
+                    dexchange[zindo_channel(i)][zindo_channel(q)] +=
+                        ground.density[(mu, nu)] * dpt[(mu, nu)];
                 }
             }
-            let dweight = -eb.core_charge * dpop_a - ea.core_charge * dpop_b
-                + dpop_a * pair_data.population_b
-                + pair_data.population_a * dpop_b
-                - dexchange;
-            for q in 0..3 {
-                let mut response_term = pair_data.gamma.g[q] * dweight;
-                for i in 0..na {
-                    for j in 0..nb {
-                        let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(j));
-                        response_term +=
-                            2.0 * dpt[(oa + i, ob + j)] * beta * pair_data.overlap[i][j].g[q];
-                    }
-                }
-                hessian[(3 * pair_data.ia + q, coord)] -= response_term;
-                hessian[(3 * pair_data.ib + q, coord)] += response_term;
+            for axis in 0..3 {
+                let value = pair.response_term(dpt, dexchange, axis);
+                hessian[(3 * pair.ia + axis, coord)] -= value;
+                hessian[(3 * pair.ib + axis, coord)] += value;
             }
         }
     }
-    for i in 0..ncoord {
-        for j in 0..i {
-            let value = 0.5 * (hessian[(i, j)] + hessian[(j, i)]);
-            hessian[(i, j)] = value;
-            hessian[(j, i)] = value;
-        }
-    }
+    symmetrize(&mut hessian);
     Ok((ground, gradient, hessian))
 }
 
@@ -2323,6 +2830,21 @@ fn ao_position_matrices(
             r[axis][(o, pidx)] = rsp;
             r[axis][(pidx, o)] = rsp;
         }
+        if e.has_d() {
+            // OpenMOPAC `dipol`: one-centre p-d polarisation terms.
+            let pd = pd_radial(e);
+            for (dir, rm) in r.iter_mut().enumerate() {
+                for p in 0..3 {
+                    for d in 0..5 {
+                        let v = pd * pd_angular(p, d, dir);
+                        if v != 0.0 {
+                            rm[(o + 1 + p, o + 4 + d)] = v;
+                            rm[(o + 4 + d, o + 1 + p)] = v;
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(r)
 }
@@ -2387,8 +2909,105 @@ fn permanent_dipole_au(
         }
         mu[axis] -= electronic;
     }
-    Ok(mu)
+    // About the centre of mass, so an ion's dipole does not depend on where the
+    // coordinate origin is (net charge = cores minus the density's trace).
+    let mut net = 0.0;
+    for atom in &mol.atoms {
+        net += params.element(atom.z)?.core_charge;
+    }
+    for i in 0..n {
+        net -= density[(i, i)];
+    }
+    let c = crate::system::dipole_about_center_of_mass(mol, net, Vec3::new(mu[0], mu[1], mu[2]));
+    Ok([c.x, c.y, c.z])
 }
+
+/// `n_states = 0` asks for nothing; refuse it rather than return an empty list
+/// that looks like a molecule with no excited states.
+fn ensure_states_requested(options: &ZindoOptions) -> Result<()> {
+    if options.n_states == 0 {
+        return Err(XndoError::InvalidInput(
+            "n_states must be at least 1".to_string(),
+        ));
+    }
+    // An active space with no occupied or no virtual orbitals has no single
+    // excitation, and an empty list would read as a molecule with no excited
+    // states -- the same reason a zero root count is refused.
+    for (name, value) in [
+        ("active_occupied", options.active_occupied),
+        ("active_virtual", options.active_virtual),
+    ] {
+        if value == Some(0) {
+            return Err(XndoError::InvalidInput(format!(
+                "{name} must be at least 1 when given"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The spin-adapted RHF-CIS builders take a singlet or triplet sector;
+/// `CisSpin::Unrestricted` names the UCIS sector, which has its own functions.
+fn ensure_rhf_cis_spin(spin: CisSpin) -> Result<()> {
+    if spin == CisSpin::Unrestricted {
+        return Err(XndoError::InvalidInput(
+            "CisSpin::Unrestricted is the UCIS sector; use zindo_s_ucis, zindo_s_ucis_gradients \
+             or zindo_s_ucis_hessians"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Spin-adapted RHF-CIS needs a restricted closed-shell reference. Built on a
+/// UHF ground state it would use the alpha orbitals alone and return singlets
+/// and triplets of a state that is neither.
+fn ensure_rhf_cis_reference(ground: &ZindoResult) -> Result<()> {
+    if ground.unrestricted {
+        return Err(XndoError::InvalidInput(
+            "spin-adapted RHF-CIS needs an RHF reference; this one is UHF (reference Uhf or \
+             multiplicity > 1), whose excited states come from the UCIS functions"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The error for a reference with no single excitation at all: no electrons,
+/// or no virtual orbital to promote one into.
+fn no_single_excitations() -> XndoError {
+    XndoError::InvalidInput(
+        "this reference has no single excitation (no occupied or no virtual orbital), \
+         so it has no CIS states"
+            .to_string(),
+    )
+}
+
+/// Refuse a CIS/UCIS spectrum whose lowest root is not a positive excitation.
+///
+/// A CIS eigenvalue at or below zero means the reference determinant is not a
+/// minimum of the energy with respect to that excitation: an RHF reference with
+/// a triplet instability, or a UHF reference on the wrong solution. Such a root
+/// used to be dropped silently, so the "lowest triplet" reported was really the
+/// next one up, and the state-property and state-derivative APIs counted roots
+/// differently. Every CIS path now stops here instead, naming the root.
+fn ensure_positive_excitations(omega: &[f64], what: &str) -> Result<()> {
+    // Roots are in ascending order, so the first one decides.
+    match omega.first() {
+        Some(&e) if e.is_nan() || e < -CIS_ZERO_EV => Err(XndoError::InvalidInput(format!(
+            "{what}: the lowest excitation energy is {e:.6} eV; the reference \
+             determinant is unstable with respect to this excitation, so no \
+             excited states are reported"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Width (eV) of the band around zero excitation energy. A root inside it is the
+/// other component of a degenerate ground state (the pi_x -> pi_y root of OH),
+/// not an excited state, and is skipped by every CIS path alike. A root below it
+/// is an instability of the reference and is an error.
+pub(crate) const CIS_ZERO_EV: f64 = 1.0e-6;
 
 fn scale3(v: [f64; 3], factor: f64) -> [f64; 3] {
     [v[0] * factor, v[1] * factor, v[2] * factor]
@@ -2486,7 +3105,7 @@ fn ensure_state_specific_roots_are_isolated(
     let requested = energies
         .iter()
         .enumerate()
-        .filter(|(_, energy)| energy.is_finite() && **energy > 0.0)
+        .filter(|(_, energy)| energy.is_finite() && **energy > CIS_ZERO_EV)
         .take(requested_states)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -2508,7 +3127,96 @@ fn ensure_state_specific_roots_are_isolated(
     Ok(())
 }
 
-fn ucis_singles(ground: &ZindoResult, options: &ZindoOptions) -> Vec<UcisSingle> {
+/// Orbital energies closer than this (eV) are treated as one degenerate set
+/// when an active window is cut.
+const WINDOW_DEGENERACY_EV: f64 = 1.0e-4;
+
+/// The CIS active window `occupied_start..nocc` x `nocc..virtual_end` for one
+/// spin channel, refused when an edge would split a degenerate set.
+///
+/// A window that keeps one partner of a degenerate pair and drops the other
+/// keeps whichever mixture the diagonalizer happened to return, so the
+/// excitation energies and intensities change when the molecule is rotated
+/// (4.3 meV on benzene's S1 with `active_occupied = active_virtual = 1`).
+fn active_window(
+    energies_ev: &[f64],
+    nocc: usize,
+    nmo: usize,
+    options: &ZindoOptions,
+) -> Result<(usize, usize)> {
+    match window_bounds(
+        energies_ev,
+        nocc,
+        nmo,
+        options.active_occupied,
+        options.active_virtual,
+    ) {
+        Ok(bounds) => Ok(bounds),
+        Err(WindowSplit::Occupied { given, whole }) => Err(XndoError::InvalidInput(format!(
+            "active_occupied = {given} splits a set of degenerate occupied orbitals, which makes \
+             the excited states depend on the molecule's orientation; use {whole} to include \
+             the whole set"
+        ))),
+        Err(WindowSplit::Virtual { given, whole }) => Err(XndoError::InvalidInput(format!(
+            "active_virtual = {given} splits a set of degenerate virtual orbitals, which makes \
+             the excited states depend on the molecule's orientation; use {whole} to include \
+             the whole set"
+        ))),
+    }
+}
+
+/// A CIS window edge that splits a degenerate set: the count given and the
+/// count that includes the whole set.
+#[derive(Debug, PartialEq, Eq)]
+enum WindowSplit {
+    Occupied { given: usize, whole: usize },
+    Virtual { given: usize, whole: usize },
+}
+
+/// The index arithmetic of [`active_window`], kept apart from its messages
+/// so that it can be proved (see `proofs` below). Saturating: a window count
+/// near `usize::MAX` means "everything", and must not wrap around.
+fn window_bounds(
+    energies_ev: &[f64],
+    nocc: usize,
+    nmo: usize,
+    active_occupied: Option<usize>,
+    active_virtual: Option<usize>,
+) -> std::result::Result<(usize, usize), WindowSplit> {
+    let occupied_start = active_occupied
+        .map(|n| nocc.saturating_sub(n.min(nocc)))
+        .unwrap_or(0);
+    let virtual_end = active_virtual
+        .map(|n| nocc.saturating_add(n).min(nmo))
+        .unwrap_or(nmo);
+    let degenerate = |a: usize, b: usize| {
+        b < energies_ev.len() && (energies_ev[a] - energies_ev[b]).abs() < WINDOW_DEGENERACY_EV
+    };
+    if occupied_start > 0 && occupied_start < nocc && degenerate(occupied_start - 1, occupied_start)
+    {
+        let mut start = occupied_start;
+        while start > 0 && degenerate(start - 1, start) {
+            start -= 1;
+        }
+        return Err(WindowSplit::Occupied {
+            given: nocc - occupied_start,
+            whole: nocc - start,
+        });
+    }
+    if virtual_end < nmo && virtual_end > nocc && degenerate(virtual_end - 1, virtual_end) {
+        let mut end = virtual_end;
+        while end < nmo && degenerate(end - 1, end) {
+            end += 1;
+        }
+        return Err(WindowSplit::Virtual {
+            given: virtual_end - nocc,
+            whole: end - nocc,
+        });
+    }
+    Ok((occupied_start, virtual_end))
+}
+
+fn ucis_singles(ground: &ZindoResult, options: &ZindoOptions) -> Result<Vec<UcisSingle>> {
     let nmo_alpha = ground.mo_coeff.cols;
     let nmo_beta = ground
         .mo_coeff_beta
@@ -2516,18 +3224,17 @@ fn ucis_singles(ground: &ZindoResult, options: &ZindoOptions) -> Vec<UcisSingle>
         .map(|coefficients| coefficients.cols)
         .unwrap_or(0);
     let mut singles = Vec::new();
-    for (spin, nocc, nmo) in [
-        (SpinChannel::Alpha, ground.n_alpha, nmo_alpha),
-        (SpinChannel::Beta, ground.n_beta, nmo_beta),
+    let beta_energies = ground.mo_energies_beta_ev.as_deref().unwrap_or(&[]);
+    for (spin, nocc, nmo, energies) in [
+        (
+            SpinChannel::Alpha,
+            ground.n_alpha,
+            nmo_alpha,
+            &ground.mo_energies_ev[..],
+        ),
+        (SpinChannel::Beta, ground.n_beta, nmo_beta, beta_energies),
     ] {
-        let occupied_start = options
-            .active_occupied
-            .map(|count| nocc.saturating_sub(count.min(nocc)))
-            .unwrap_or(0);
-        let virtual_end = options
-            .active_virtual
-            .map(|count| (nocc + count).min(nmo))
-            .unwrap_or(nmo);
+        let (occupied_start, virtual_end) = active_window(energies, nocc, nmo, options)?;
         for occupied in occupied_start..nocc {
             for virtual_orbital in nocc..virtual_end {
                 singles.push(UcisSingle {
@@ -2538,7 +3245,7 @@ fn ucis_singles(ground: &ZindoResult, options: &ZindoOptions) -> Vec<UcisSingle>
             }
         }
     }
-    singles
+    Ok(singles)
 }
 
 fn channel_coefficients(ground: &ZindoResult, spin: SpinChannel) -> &Matrix {
@@ -2767,26 +3474,7 @@ fn build_ucis_matrix_second_derivative(
 }
 
 fn zindo_uhf_jk_derivative(data: &ZindoUhfResponseData, coordinate: usize) -> (Matrix, Matrix) {
-    let mut jx = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    let kx = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    for pair in &data.pairs {
-        let Some((axis, sign)) = pair_coordinate(pair, coordinate) else {
-            continue;
-        };
-        let value = sign * pair.gamma.g[axis];
-        let oa = data.basis.atom_offset[pair.ia];
-        let ob = data.basis.atom_offset[pair.ib];
-        for i in 0..data.basis.atom_norb[pair.ia] {
-            for q in 0..data.basis.atom_norb[pair.ib] {
-                let mu = oa + i;
-                let nu = ob + q;
-                jx[(mu, nu)] = value;
-                jx[(nu, mu)] = value;
-            }
-        }
-    }
-    // kx stays zero: see zindo_jk_derivative.
-    (jx, kx)
+    pairs_jk_derivative(&data.pairs, data.basis.nao(), coordinate)
 }
 
 fn zindo_uhf_jk_second_derivative(
@@ -2794,66 +3482,32 @@ fn zindo_uhf_jk_second_derivative(
     coordinate_x: usize,
     coordinate_y: usize,
 ) -> (Matrix, Matrix) {
-    let mut jxy = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    let kxy = Matrix::zeros(data.basis.nao(), data.basis.nao());
-    for pair in &data.pairs {
-        let (Some((axis_x, sign_x)), Some((axis_y, sign_y))) = (
-            pair_coordinate(pair, coordinate_x),
-            pair_coordinate(pair, coordinate_y),
-        ) else {
-            continue;
-        };
-        let value = sign_x * sign_y * pair.gamma.h[axis_x][axis_y];
-        let oa = data.basis.atom_offset[pair.ia];
-        let ob = data.basis.atom_offset[pair.ib];
-        for i in 0..data.basis.atom_norb[pair.ia] {
-            for q in 0..data.basis.atom_norb[pair.ib] {
-                let mu = oa + i;
-                let nu = ob + q;
-                jxy[(mu, nu)] = value;
-                jxy[(nu, mu)] = value;
-            }
-        }
-    }
-    // kxy stays zero: see zindo_jk_derivative.
-    (jxy, kxy)
+    pairs_jk_second_derivative(&data.pairs, data.basis.nao(), coordinate_x, coordinate_y)
 }
 
 fn zindo_uhf_ground_gradient(
     mol: &Molecule,
-    params: &ZindoParameters,
     ground: &ZindoResult,
     data: &ZindoUhfResponseData,
 ) -> Result<Vec<Vec3>> {
+    Ok(pairs_ground_gradient(mol, ground, &data.pairs))
+}
+
+/// Ground-state gradient assembled from the pair energies at the converged
+/// density (Hellmann-Feynman plus the SCF stationarity).
+fn pairs_ground_gradient(
+    mol: &Molecule,
+    ground: &ZindoResult,
+    pairs: &[ZindoPairDerivatives],
+) -> Vec<Vec3> {
     let mut gradient = vec![Vec3::zero(); mol.atoms.len()];
-    for pair in &data.pairs {
-        let ea = params.element(mol.atoms[pair.ia].z)?;
-        let eb = params.element(mol.atoms[pair.ib].z)?;
-        let oa = data.basis.atom_offset[pair.ia];
-        let ob = data.basis.atom_offset[pair.ib];
-        let mut resonance = Dual2::constant(0.0);
-        for i in 0..data.basis.atom_norb[pair.ia] {
-            for q in 0..data.basis.atom_norb[pair.ib] {
-                let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                resonance =
-                    resonance + pair.overlap[i][q] * (ground.density[(oa + i, ob + q)] * beta);
-            }
-        }
-        let fixed = pair_energy(
-            pair.gamma,
-            pair.core,
-            ea.core_charge,
-            eb.core_charge,
-            pair.population_a,
-            pair.population_b,
-            pair.exchange,
-            resonance,
-        );
+    for pair in pairs {
+        let fixed = pair.fixed_energy(&ground.density);
         let value = Vec3::new(fixed.g[0], fixed.g[1], fixed.g[2]);
         gradient[pair.ia] -= value;
         gradient[pair.ib] += value;
     }
-    Ok(gradient)
+    gradient
 }
 
 /// Spin-orbital CIS gradients on a ZINDO/S UHF reference.
@@ -2862,6 +3516,7 @@ pub fn zindo_s_ucis_gradients(
     params: &ZindoParameters,
     options: &ZindoOptions,
 ) -> Result<ZindoCisGradientResult> {
+    ensure_states_requested(options)?;
     let ground = run_zindo_s(mol, params, options)?;
     if !ground.unrestricted {
         return Err(XndoError::InvalidInput(
@@ -2870,24 +3525,25 @@ pub fn zindo_s_ucis_gradients(
     }
     if mol.atoms.len() == 2 {
         return Err(XndoError::LinearAlgebra(
-            "an open-shell diatomic state-specific UCIS gradient is not unique on a degenerate electronic surface; use a specified state-averaged or diabatic model"
+            "UCIS state gradients are refused for every open-shell diatomic: in a degenerate (Pi, Delta) state they are not unique without a state-averaged or diabatic model, and degeneracy is not detected, so a non-degenerate diatomic such as H2+ is refused too"
                 .into(),
         ));
     }
     let data = zindo_uhf_response_data(mol, params, &ground)?;
+    // State derivatives are built on canonical orbitals, which need the
+    // derivative a degenerate pair coupled by the geometry does not have.
+    for response in &data.responses {
+        response.orbital_derivatives()?;
+    }
     let (j, k, _) = build_jk(mol, params, &data.basis)?;
-    let singles = ucis_singles(&ground, options);
-    let ground_gradient = zindo_uhf_ground_gradient(mol, params, &ground, &data)?;
+    let singles = ucis_singles(&ground, options)?;
+    let ground_gradient = zindo_uhf_ground_gradient(mol, &ground, &data)?;
     if singles.is_empty() {
-        return Ok(ZindoCisGradientResult {
-            ground,
-            ground_gradient,
-            spin: CisSpin::Unrestricted,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let matrix = build_ucis_matrix(&ground, &singles, &j, &k);
     let (omega, vectors) = symmetric_eigen(&matrix)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     ensure_state_specific_roots_are_isolated(&omega, options.n_states, "UCIS")?;
     let ncoord = 3 * mol.atoms.len();
     let mut derivatives = vec![vec![0.0; ncoord]; omega.len()];
@@ -2913,7 +3569,7 @@ pub fn zindo_s_ucis_gradients(
     }
     let mut states = Vec::new();
     for state in 0..omega.len() {
-        if !omega[state].is_finite() || omega[state] <= 0.0 {
+        if !omega[state].is_finite() || omega[state] <= CIS_ZERO_EV {
             continue;
         }
         if states.len() >= options.n_states {
@@ -2958,6 +3614,16 @@ pub fn zindo_s_ucis_hessians(
     params: &ZindoParameters,
     options: &ZindoOptions,
 ) -> Result<ZindoCisHessianResult> {
+    ensure_states_requested(options)?;
+    // The ground-state UHF Hessian of a diatomic is well defined, but a
+    // state-specific UCIS Hessian is not, for the same reason as the UCIS
+    // gradient (`zindo_s_ucis_gradients`).
+    if mol.atoms.len() == 2 {
+        return Err(XndoError::LinearAlgebra(
+            "UCIS state hessians are refused for every open-shell diatomic: in a degenerate (Pi, Delta) state they are not unique without a state-averaged or diabatic model, and degeneracy is not detected, so a non-degenerate diatomic such as H2+ is refused too"
+                .into(),
+        ));
+    }
     let (ground, ground_gradient, ground_hessian) = analytic_ground_hessian(mol, params, options)?;
     if !ground.unrestricted {
         return Err(XndoError::InvalidInput(
@@ -2965,20 +3631,20 @@ pub fn zindo_s_ucis_hessians(
         ));
     }
     let data = zindo_uhf_response_data(mol, params, &ground)?;
+    // State derivatives are built on canonical orbitals, which need the
+    // derivative a degenerate pair coupled by the geometry does not have.
+    for response in &data.responses {
+        response.orbital_derivatives()?;
+    }
     let basis = &data.basis;
     let (j, k, _) = build_jk(mol, params, basis)?;
-    let singles = ucis_singles(&ground, options);
+    let singles = ucis_singles(&ground, options)?;
     if singles.is_empty() {
-        return Ok(ZindoCisHessianResult {
-            ground,
-            ground_gradient,
-            ground_hessian,
-            spin: CisSpin::Unrestricted,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let matrix = build_ucis_matrix(&ground, &singles, &j, &k);
     let (omega, vectors) = symmetric_eigen(&matrix)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     ensure_state_specific_roots_are_isolated(&omega, options.n_states, "UCIS")?;
     let ncoord = 3 * mol.atoms.len();
     let jk_first = (0..ncoord)
@@ -3013,7 +3679,7 @@ pub fn zindo_s_ucis_hessians(
     for coordinate_x in 0..ncoord {
         for coordinate_y in 0..=coordinate_x {
             let (known_alpha, known_beta) =
-                zindo_known_fock_second_uhf(mol, params, &data, coordinate_x, coordinate_y)?;
+                zindo_known_fock_second_uhf(&data, coordinate_x, coordinate_y)?;
             let second = solve_uhf_second_response(
                 &ground.mo_coeff,
                 coefficients_beta,
@@ -3081,7 +3747,7 @@ pub fn zindo_s_ucis_hessians(
     }
     let mut states = Vec::new();
     for state in 0..omega.len() {
-        if !omega[state].is_finite() || omega[state] <= 0.0 {
+        if !omega[state].is_finite() || omega[state] <= CIS_ZERO_EV {
             continue;
         }
         if states.len() >= options.n_states {
@@ -3197,6 +3863,7 @@ pub fn zindo_s_ucis(
     params: &ZindoParameters,
     options: &ZindoOptions,
 ) -> Result<ZindoSpectrum> {
+    ensure_states_requested(options)?;
     let ground = run_zindo_s(mol, params, options)?;
     if !ground.unrestricted {
         return Err(XndoError::InvalidInput(
@@ -3208,18 +3875,13 @@ pub fn zindo_s_ucis(
     let r_ao = ao_position_matrices(mol, params, &basis)?;
     let ground_dipole_au = permanent_dipole_au(mol, params, &basis, &ground.density, &r_ao)?;
     let ground_dipole_debye = scale3(ground_dipole_au, DEBYE_PER_E_BOHR);
-    let singles = ucis_singles(&ground, options);
+    let singles = ucis_singles(&ground, options)?;
     if singles.is_empty() {
-        return Ok(ZindoSpectrum {
-            ground,
-            spin: CisSpin::Unrestricted,
-            ground_dipole_au,
-            ground_dipole_debye,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let matrix = build_ucis_matrix(&ground, &singles, &j, &k);
     let (omega, vectors) = symmetric_eigen(&matrix)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     let mut transition_integrals = vec![[0.0; 3]; singles.len()];
     for (index, single) in singles.iter().enumerate() {
         let coefficients = channel_coefficients(&ground, single.spin);
@@ -3235,7 +3897,7 @@ pub fn zindo_s_ucis(
     let mut states = Vec::new();
     for state in 0..omega.len() {
         let energy = omega[state];
-        if !energy.is_finite() || energy <= 0.0 {
+        if !energy.is_finite() || energy <= CIS_ZERO_EV {
             continue;
         }
         if states.len() >= options.n_states {
@@ -3263,6 +3925,10 @@ pub fn zindo_s_ucis(
                 occupied: singles[index].occupied + 1,
                 virtual_orbital: singles[index].virtual_orbital + 1,
                 coefficient,
+                channel: Some(match singles[index].spin {
+                    SpinChannel::Alpha => "alpha",
+                    SpinChannel::Beta => "beta",
+                }),
             })
             .collect();
         let dipole_strength = transition.iter().map(|value| value * value).sum::<f64>();
@@ -3293,7 +3959,8 @@ pub fn zindo_s_ucis(
             s2_expectation: f64::NAN,
             energy_ev: energy,
             state_total_energy_ev: ground.total_ev + energy,
-            state_total_energy_hartree: (ground.total_ev + energy) / ZINDO_AU2EV,
+            state_total_energy_hartree: (ground.total_ev + energy)
+                / crate::constants::HARTREE_TO_EV,
             energy_cm1: energy * EV_TO_WAVENUMBER_CM1,
             wavelength_nm: Some(EV_NM / energy),
             oscillator_strength,
@@ -3336,30 +4003,26 @@ pub fn zindo_s_cis_gradients(
     options: &ZindoOptions,
     spin: CisSpin,
 ) -> Result<ZindoCisGradientResult> {
+    ensure_states_requested(options)?;
+    ensure_rhf_cis_spin(spin)?;
     let ground = run_zindo_s(mol, params, options)?;
+    ensure_rhf_cis_reference(&ground)?;
     let response_data = zindo_response_data(mol, params, &ground)?;
+    // State derivatives are built on canonical orbitals, which need the
+    // derivative a degenerate pair coupled by the geometry does not have.
+    for response in &response_data.responses {
+        response.orbital_derivatives()?;
+    }
     let basis = &response_data.basis;
     let (j, k, _) = build_jk(mol, params, basis)?;
     let nmo = ground.mo_energies_ev.len();
     let nocc = ground.n_occ;
-    let occ_start = options
-        .active_occupied
-        .map(|n| nocc.saturating_sub(n.min(nocc)))
-        .unwrap_or(0);
-    let virt_end = options
-        .active_virtual
-        .map(|n| (nocc + n).min(nmo))
-        .unwrap_or(nmo);
+    let (occ_start, virt_end) = active_window(&ground.mo_energies_ev, nocc, nmo, options)?;
     let singles = (occ_start..nocc)
         .flat_map(|i| (nocc..virt_end).map(move |a| (i, a)))
         .collect::<Vec<_>>();
     if singles.is_empty() {
-        return Ok(ZindoCisGradientResult {
-            ground,
-            ground_gradient: vec![Vec3::zero(); mol.atoms.len()],
-            spin,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let ns = singles.len();
     let mut a_matrix = Matrix::zeros(ns, ns);
@@ -3382,38 +4045,12 @@ pub fn zindo_s_cis_gradients(
         }
     }
     let (omega, x) = symmetric_eigen(&a_matrix)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     ensure_state_specific_roots_are_isolated(&omega, options.n_states, spin.as_str())?;
     let ncoord = 3 * mol.atoms.len();
     let mut omega_derivatives = vec![vec![0.0; ncoord]; omega.len()];
     for (coord, response) in response_data.responses.iter().enumerate() {
-        let mut jx = Matrix::zeros(basis.nao(), basis.nao());
-        let kx = Matrix::zeros(basis.nao(), basis.nao());
-        for pair in &response_data.pairs {
-            let axis = coord % 3;
-            let atom = coord / 3;
-            let sign = if atom == pair.ia {
-                -1.0
-            } else if atom == pair.ib {
-                1.0
-            } else {
-                0.0
-            };
-            if sign == 0.0 {
-                continue;
-            }
-            let value = sign * pair.gamma.g[axis];
-            let oa = basis.atom_offset[pair.ia];
-            let ob = basis.atom_offset[pair.ib];
-            for i in 0..basis.atom_norb[pair.ia] {
-                for q in 0..basis.atom_norb[pair.ib] {
-                    let mu = oa + i;
-                    let nu = ob + q;
-                    jx[(mu, nu)] = value;
-                    jx[(nu, mu)] = value;
-                    // kx stays zero: see zindo_jk_derivative.
-                }
-            }
-        }
+        let (jx, kx) = pairs_jk_derivative(&response_data.pairs, basis.nao(), coord);
         let mut ax = Matrix::zeros(ns, ns);
         for pidx in 0..ns {
             let (i, a) = singles[pidx];
@@ -3466,37 +4103,10 @@ pub fn zindo_s_cis_gradients(
         }
     }
 
-    let mut ground_gradient = vec![Vec3::zero(); mol.atoms.len()];
-    for pair in &response_data.pairs {
-        let ea = params.element(mol.atoms[pair.ia].z)?;
-        let eb = params.element(mol.atoms[pair.ib].z)?;
-        let oa = basis.atom_offset[pair.ia];
-        let ob = basis.atom_offset[pair.ib];
-        let mut resonance = Dual2::constant(0.0);
-        for i in 0..basis.atom_norb[pair.ia] {
-            for q in 0..basis.atom_norb[pair.ib] {
-                let beta = 0.5 * (ea.beta_for_orb(i) + eb.beta_for_orb(q));
-                resonance =
-                    resonance + pair.overlap[i][q] * (ground.density[(oa + i, ob + q)] * beta);
-            }
-        }
-        let fixed = pair_energy(
-            pair.gamma,
-            pair.core,
-            ea.core_charge,
-            eb.core_charge,
-            pair.population_a,
-            pair.population_b,
-            pair.exchange,
-            resonance,
-        );
-        let value = Vec3::new(fixed.g[0], fixed.g[1], fixed.g[2]);
-        ground_gradient[pair.ia] -= value;
-        ground_gradient[pair.ib] += value;
-    }
+    let ground_gradient = pairs_ground_gradient(mol, &ground, &response_data.pairs);
     let mut states = Vec::new();
     for state in 0..omega.len() {
-        if !omega[state].is_finite() || omega[state] <= 0.0 {
+        if !omega[state].is_finite() || omega[state] <= CIS_ZERO_EV {
             continue;
         }
         if states.len() >= options.n_states {
@@ -3544,31 +4154,26 @@ pub fn zindo_s_cis_hessians(
     options: &ZindoOptions,
     spin: CisSpin,
 ) -> Result<ZindoCisHessianResult> {
+    ensure_states_requested(options)?;
+    ensure_rhf_cis_spin(spin)?;
     let (ground, ground_gradient, ground_hessian) = analytic_ground_hessian(mol, params, options)?;
+    ensure_rhf_cis_reference(&ground)?;
     let data = zindo_response_data(mol, params, &ground)?;
+    // State derivatives are built on canonical orbitals, which need the
+    // derivative a degenerate pair coupled by the geometry does not have.
+    for response in &data.responses {
+        response.orbital_derivatives()?;
+    }
     let basis = &data.basis;
     let (j, k, _) = build_jk(mol, params, basis)?;
     let nmo = ground.mo_energies_ev.len();
     let nocc = ground.n_occ;
-    let occ_start = options
-        .active_occupied
-        .map(|n| nocc.saturating_sub(n.min(nocc)))
-        .unwrap_or(0);
-    let virt_end = options
-        .active_virtual
-        .map(|n| (nocc + n).min(nmo))
-        .unwrap_or(nmo);
+    let (occ_start, virt_end) = active_window(&ground.mo_energies_ev, nocc, nmo, options)?;
     let singles = (occ_start..nocc)
         .flat_map(|i| (nocc..virt_end).map(move |a| (i, a)))
         .collect::<Vec<_>>();
     if singles.is_empty() {
-        return Ok(ZindoCisHessianResult {
-            ground,
-            ground_gradient,
-            ground_hessian,
-            spin,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let ns = singles.len();
     let ncoord = 3 * mol.atoms.len();
@@ -3592,6 +4197,7 @@ pub fn zindo_s_cis_hessians(
         }
     }
     let (omega, x) = symmetric_eigen(&a_matrix)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     ensure_state_specific_roots_are_isolated(&omega, options.n_states, spin.as_str())?;
     let jk_first = (0..ncoord)
         .map(|coordinate| zindo_jk_derivative(&data, coordinate))
@@ -3649,8 +4255,7 @@ pub fn zindo_s_cis_hessians(
         .collect::<Vec<_>>();
     for coordinate_x in 0..ncoord {
         for coordinate_y in 0..=coordinate_x {
-            let known =
-                zindo_known_fock_second(mol, params, &ground, &data, coordinate_x, coordinate_y)?;
+            let known = zindo_known_fock_second(&ground, &data, coordinate_x, coordinate_y)?;
             let second = solve_rhf_second_response(
                 &ground.mo_coeff,
                 &ground.mo_energies_ev,
@@ -3750,7 +4355,7 @@ pub fn zindo_s_cis_hessians(
     }
     let mut states = Vec::new();
     for state in 0..omega.len() {
-        if !omega[state].is_finite() || omega[state] <= 0.0 {
+        if !omega[state].is_finite() || omega[state] <= CIS_ZERO_EV {
             continue;
         }
         if states.len() >= options.n_states {
@@ -3839,7 +4444,10 @@ pub fn zindo_s_cis_spin(
     options: &ZindoOptions,
     spin: CisSpin,
 ) -> Result<ZindoSpectrum> {
+    ensure_states_requested(options)?;
+    ensure_rhf_cis_spin(spin)?;
     let ground = run_zindo_s(mol, params, options)?;
+    ensure_rhf_cis_reference(&ground)?;
     let basis = ZBasis::build(mol, params)?;
     let (j, k, _) = build_jk(mol, params, &basis)?;
     let r_ao = ao_position_matrices(mol, params, &basis)?;
@@ -3848,33 +4456,14 @@ pub fn zindo_s_cis_spin(
     let nmo = ground.mo_energies_ev.len();
     let nocc = ground.n_occ;
     if nocc == 0 || nocc >= nmo {
-        return Ok(ZindoSpectrum {
-            ground,
-            spin,
-            ground_dipole_au,
-            ground_dipole_debye,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
-    let occ_start = options
-        .active_occupied
-        .map(|n| nocc.saturating_sub(n.min(nocc)))
-        .unwrap_or(0);
-    let virt_end = options
-        .active_virtual
-        .map(|n| (nocc + n).min(nmo))
-        .unwrap_or(nmo);
+    let (occ_start, virt_end) = active_window(&ground.mo_energies_ev, nocc, nmo, options)?;
     let singles: Vec<(usize, usize)> = (occ_start..nocc)
         .flat_map(|i| (nocc..virt_end).map(move |a| (i, a)))
         .collect();
     if singles.is_empty() {
-        return Ok(ZindoSpectrum {
-            ground,
-            spin,
-            ground_dipole_au,
-            ground_dipole_debye,
-            states: Vec::new(),
-        });
+        return Err(no_single_excitations());
     }
     let ns = singles.len();
     let mut a_mat = Matrix::zeros(ns, ns);
@@ -3897,6 +4486,7 @@ pub fn zindo_s_cis_spin(
         }
     }
     let (omega, x) = symmetric_eigen(&a_mat)?;
+    ensure_positive_excitations(&omega, "ZINDO/S CIS")?;
     let mut ria = vec![[0.0; 3]; ns];
     if spin == CisSpin::Singlet {
         for (idx, &(i, a)) in singles.iter().enumerate() {
@@ -3906,10 +4496,15 @@ pub fn zindo_s_cis_spin(
         }
     }
     let mut states = Vec::new();
-    for st in 0..omega.len().min(options.n_states) {
+    for st in 0..omega.len() {
         let e = omega[st];
-        if !e.is_finite() || e <= 0.0 {
+        if !e.is_finite() || e <= CIS_ZERO_EV {
             continue;
+        }
+        // Count excited states, not roots, as the state-derivative paths do,
+        // so `n_states` selects the same states everywhere.
+        if states.len() >= options.n_states {
+            break;
         }
         let mut mu = [0.0; 3];
         let mut coeffs = Vec::with_capacity(ns);
@@ -3932,6 +4527,7 @@ pub fn zindo_s_cis_spin(
                     occupied: i + 1,
                     virtual_orbital: a + 1,
                     coefficient,
+                    channel: None,
                 }
             })
             .collect();
@@ -3972,7 +4568,7 @@ pub fn zindo_s_cis_spin(
             s2_expectation,
             energy_ev: e,
             state_total_energy_ev: ground.total_ev + e,
-            state_total_energy_hartree: (ground.total_ev + e) / ZINDO_AU2EV,
+            state_total_energy_hartree: (ground.total_ev + e) / crate::constants::HARTREE_TO_EV,
             energy_cm1: e * EV_TO_WAVENUMBER_CM1,
             wavelength_nm: Some(EV_NM / e),
             oscillator_strength: fosc,
@@ -4007,6 +4603,169 @@ pub fn zindo_s_cis_spin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Standard positive-phase real Slater function of ZINDO/S AO slot `slot`
+    /// (s, px, py, pz, z2, x2-y2, xy, xz, yz) at displacement `v` (Bohr).
+    fn real_sto(n: u8, zeta: f64, slot: usize, v: [f64; 3]) -> f64 {
+        let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let fact: f64 = (1..=(2 * n as u64)).map(|k| k as f64).product();
+        let norm = (2.0 * zeta).powf(n as f64 + 0.5) / fact.sqrt();
+        let radial = norm * r.powi(n as i32 - 1) * (-zeta * r).exp();
+        let pi = std::f64::consts::PI;
+        let (x, y, z) = (v[0] / r, v[1] / r, v[2] / r);
+        let ang = match slot {
+            0 => (1.0 / (4.0 * pi)).sqrt(),
+            1 => (3.0 / (4.0 * pi)).sqrt() * x,
+            2 => (3.0 / (4.0 * pi)).sqrt() * y,
+            3 => (3.0 / (4.0 * pi)).sqrt() * z,
+            4 => (5.0 / (16.0 * pi)).sqrt() * (3.0 * z * z - 1.0),
+            5 => (15.0 / (16.0 * pi)).sqrt() * (x * x - y * y),
+            6 => (15.0 / (4.0 * pi)).sqrt() * x * y,
+            7 => (15.0 / (4.0 * pi)).sqrt() * x * z,
+            _ => (15.0 / (4.0 * pi)).sqrt() * y * z,
+        };
+        radial * ang
+    }
+
+    fn contracted(e: &ZindoElement, slot: usize, v: [f64; 3]) -> f64 {
+        let (n, terms, count) = e.shell(ZINDO_L[slot]);
+        terms
+            .iter()
+            .take(count)
+            .map(|&(z, w)| w * real_sto(n, z, slot, v))
+            .sum()
+    }
+
+    /// Brute-force overlap matrix by quadrature in prolate spheroidal
+    /// coordinates, independent of the radial kernel and of the rotation.
+    fn brute_force_overlap(
+        ea: &ZindoElement,
+        ra: [f64; 3],
+        eb: &ZindoElement,
+        rb: [f64; 3],
+    ) -> Vec<f64> {
+        let d = [rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]];
+        let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let e3 = [d[0] / r, d[1] / r, d[2] / r];
+        let trial = if e3[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let dot = trial[0] * e3[0] + trial[1] * e3[1] + trial[2] * e3[2];
+        let mut e1 = [
+            trial[0] - dot * e3[0],
+            trial[1] - dot * e3[1],
+            trial[2] - dot * e3[2],
+        ];
+        let n1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
+        e1 = [e1[0] / n1, e1[1] / n1, e1[2] / n1];
+        let e2 = [
+            e3[1] * e1[2] - e3[2] * e1[1],
+            e3[2] * e1[0] - e3[0] * e1[2],
+            e3[0] * e1[1] - e3[1] * e1[0],
+        ];
+        let mid = [
+            (ra[0] + rb[0]) / 2.0,
+            (ra[1] + rb[1]) / 2.0,
+            (ra[2] + rb[2]) / 2.0,
+        ];
+        let h = r / 2.0;
+        let mut xi_nodes = Vec::new();
+        for (lo, hi) in [
+            (0.0, 0.5),
+            (0.5, 2.0),
+            (2.0, 6.0),
+            (6.0, 16.0),
+            (16.0, 40.0),
+        ] {
+            let (x, w) = crate::overlap_numeric::gauss_legendre_mapped(48, lo, hi);
+            xi_nodes.extend(x.into_iter().zip(w).map(|(s, w)| (1.0 + s, w)));
+        }
+        let (en, ew) = crate::overlap_numeric::gauss_legendre_mapped(64, -1.0, 1.0);
+        let nphi = 24;
+        let (ni, nj) = (ea.n_orb, eb.n_orb);
+        let mut out = vec![0.0; ni * nj];
+        for &(xi, wx) in &xi_nodes {
+            for (k, &eta) in en.iter().enumerate() {
+                let rho = h * ((xi * xi - 1.0) * (1.0 - eta * eta)).max(0.0).sqrt();
+                let zl = h * xi * eta;
+                let jac =
+                    h * h * h * (xi * xi - eta * eta) * wx * ew[k] * 2.0 * std::f64::consts::PI
+                        / nphi as f64;
+                for m in 0..nphi {
+                    let phi = 2.0 * std::f64::consts::PI * (m as f64 + 0.5) / nphi as f64;
+                    let (c, s) = (phi.cos(), phi.sin());
+                    let p = [
+                        mid[0] + rho * (c * e1[0] + s * e2[0]) + zl * e3[0],
+                        mid[1] + rho * (c * e1[1] + s * e2[1]) + zl * e3[1],
+                        mid[2] + rho * (c * e1[2] + s * e2[2]) + zl * e3[2],
+                    ];
+                    let va = [p[0] - ra[0], p[1] - ra[1], p[2] - ra[2]];
+                    let vb = [p[0] - rb[0], p[1] - rb[1], p[2] - rb[2]];
+                    let fa: Vec<f64> = (0..ni).map(|i| contracted(ea, i, va)).collect();
+                    let fb: Vec<f64> = (0..nj).map(|j| contracted(eb, j, vb)).collect();
+                    for i in 0..ni {
+                        for j in 0..nj {
+                            out[i * nj + j] += jac * fa[i] * fb[j];
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn spd_overlap_matches_brute_force_quadrature() {
+        let params = ZindoParameters::standard().unwrap();
+        let cases: [(u8, [f64; 3], u8, [f64; 3]); 5] = [
+            (22, [0.1, -0.2, 0.3], 17, [2.1, 2.9, 2.2]),
+            (17, [0.0, 0.0, 0.0], 26, [-1.7, 2.4, -2.6]),
+            (22, [0.0, 0.0, 0.0], 22, [2.3, -3.1, 3.7]),
+            (29, [0.4, 0.0, -0.3], 8, [0.4, 3.2, 1.9]),
+            (20, [0.0, 0.0, 0.0], 1, [1.9, 2.0, -2.2]),
+        ];
+        let mut worst = 0.0_f64;
+        for (za, ra, zb, rb) in cases {
+            let ea = params.element(za).unwrap();
+            let eb = params.element(zb).unwrap();
+            let d = [rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]];
+            let fast = spd_overlap_block_g(ea, eb, d, false);
+            let slow = brute_force_overlap(ea, ra, eb, rb);
+            for i in 0..ea.n_orb {
+                for j in 0..eb.n_orb {
+                    let (f, s) = (fast[i * eb.n_orb + j], slow[i * eb.n_orb + j]);
+                    if (f - s).abs() > 1.0e-7 {
+                        eprintln!("Z{za}-Z{zb} [{i}][{j}] kernel {f:.10} quadrature {s:.10}");
+                    }
+                    worst = worst.max((f - s).abs());
+                }
+            }
+        }
+        assert!(worst < 1.0e-7, "worst spd overlap deviation {worst:e}");
+    }
+
+    #[test]
+    fn spd_kernel_reproduces_the_sp_kernel_on_sp_pairs() {
+        let params = ZindoParameters::standard().unwrap();
+        for (za, zb, d) in [
+            (6u8, 8u8, [0.7, -1.1, 1.6]),
+            (17, 1, [-2.0, 0.4, 0.9]),
+            (16, 7, [0.0, 0.0, 3.0]),
+        ] {
+            let ea = params.element(za).unwrap();
+            let eb = params.element(zb).unwrap();
+            let general = spd_overlap_block_g(ea, eb, d, true);
+            let sp = sp_overlap_block_g(ea, eb, d);
+            for i in 0..ea.n_orb {
+                for j in 0..eb.n_orb {
+                    let diff = (general[i * eb.n_orb + j] - sp[i][j]).abs();
+                    assert!(diff < 1.0e-9, "Z{za}-Z{zb} [{i}][{j}] differs by {diff:e}");
+                }
+            }
+        }
+    }
     use crate::math::Vec3;
     use crate::system::Atom;
 
@@ -4071,17 +4830,110 @@ mod tests {
     }
 
     #[test]
-    fn d_branch_is_explicitly_rejected() {
+    fn d_branch_one_centre_integrals_are_symmetric_and_rotationally_averaged() {
+        let p = ZindoParameters::standard().unwrap();
+        let e = p.element(26).unwrap();
+        for a in 0..9 {
+            for b in 0..9 {
+                let (j, k) = one_centre_jk(e, a, b);
+                let (jt, kt) = one_centre_jk(e, b, a);
+                assert_eq!((j, k), (jt, kt));
+                if a == b {
+                    assert_eq!(j, k);
+                }
+            }
+        }
+        // Over the five real d functions, sum_b [J(a,b) - K(a,b)/2] ... is the
+        // same for every a: the d shell as a whole is spherical even though
+        // single real-orbital pairs are not, which a wrong coefficient in the
+        // Slater-Condon table breaks.
+        let shell = |a: usize| -> (f64, f64) {
+            (4..9).fold((0.0, 0.0), |(sj, sk), b| {
+                let (j, k) = one_centre_jk(e, a, b);
+                (sj + j, sk + k)
+            })
+        };
+        let (j0, k0) = shell(4);
+        for a in 5..9 {
+            let (j, k) = shell(a);
+            assert!((j - j0).abs() < 1.0e-12 && (k - k0).abs() < 1.0e-12, "d{a}");
+        }
+        // The same for the p shell seen from each d orbital, and vice versa.
+        let pd = |a: usize, range: std::ops::Range<usize>| -> (f64, f64) {
+            range.fold((0.0, 0.0), |(sj, sk), b| {
+                let (j, k) = one_centre_jk(e, a, b);
+                (sj + j, sk + k)
+            })
+        };
+        let (j0, k0) = pd(4, 1..4);
+        for a in 5..9 {
+            let (j, k) = pd(a, 1..4);
+            assert!(
+                (j - j0).abs() < 1.0e-12 && (k - k0).abs() < 1.0e-12,
+                "p from d{a}"
+            );
+        }
+        let (j0, k0) = pd(1, 4..9);
+        for a in 2..4 {
+            let (j, k) = pd(a, 4..9);
+            assert!(
+                (j - j0).abs() < 1.0e-12 && (k - k0).abs() < 1.0e-12,
+                "d from p{a}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_free_transition_metal_atom_runs() {
         let p = ZindoParameters::standard().unwrap();
         let mol = Molecule {
             atoms: vec![Atom {
-                z: 26,
+                z: 22,
                 position: Vec3::zero(),
             }],
             charge: 0.0,
-            multiplicity: 1,
+            multiplicity: 3,
         };
-        let e = run_zindo_s(&mol, &p, &ZindoOptions::default()).unwrap_err();
-        assert!(e.to_string().contains("9-AO"));
+        let options = ZindoOptions {
+            multiplicity: 3,
+            ..ZindoOptions::default()
+        };
+        let r = run_zindo_s(&mol, &p, &options).unwrap();
+        assert!(r.converged);
+        assert!((r.charges[0]).abs() < 1.0e-10);
+    }
+}
+
+/// Bounded proof (`cargo kani`): the CIS active window stays inside the
+/// orbital range for every window size and every orbital energy ordering.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For up to four orbitals, every occupied count, every window size
+    /// (including `usize::MAX`) and any orbital energies, the window stays
+    /// inside the orbital range around the HOMO, and a refused edge names a
+    /// larger window that still fits.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn active_window_is_in_range() {
+        let nmo: usize = kani::any();
+        kani::assume(nmo <= 4);
+        let nocc: usize = kani::any();
+        kani::assume(nocc <= nmo);
+        let mut energies = [0.0f64; 4];
+        for e in energies.iter_mut() {
+            let k: i8 = kani::any();
+            *e = k as f64 * 1.0e-5;
+        }
+        let occupied: Option<usize> = kani::any();
+        let virtual_: Option<usize> = kani::any();
+        match window_bounds(&energies[..nmo], nocc, nmo, occupied, virtual_) {
+            Ok((start, end)) => assert!(start <= nocc && nocc <= end && end <= nmo),
+            Err(WindowSplit::Occupied { given, whole }) => assert!(given < whole && whole <= nocc),
+            Err(WindowSplit::Virtual { given, whole }) => {
+                assert!(given < whole && nocc + whole <= nmo)
+            }
+        }
     }
 }

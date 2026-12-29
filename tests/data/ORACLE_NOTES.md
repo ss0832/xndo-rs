@@ -402,8 +402,18 @@ Two consequences:
   measurable, under MNDO/d for Na and Mg, and is unvalidatable for MNDO
   transition metals. That is recorded here rather than presented as verified.
 
-Whether xndo-rs should also refuse those elements under MNDO is a scope
-question for `docs/scope.md`, not an oracle question.
+**Resolved for v1.0.0: xndo-rs refuses them too.** The phase-3 inspection
+ran every row and found the full list MOPAC refuses under MNDO is fourteen
+elements -- the thirteen above and Cd, which MOPAC refuses for want of an MNDO
+reference although its row has no d exponent. The table rows carry d
+exponents and d one-centre values that no MNDO paper defines, so a result
+from them can be neither checked against the oracle nor traced to a source.
+`NddoParameters::mndo()` no longer loads Sc, Ti, V, Cr, Fe, Co, Ni, Cu, Zr,
+Mo, Pd, Ag, Cd and Pt (`params.rs`, `MNDO_UNREFERENCED`), so asking for one
+under MNDO is a missing-element error, as it is in MOPAC. Cd stays available
+under MNDO/d, whose reference covers it. With these gone, neither MNDO nor
+MNDO/d carries a transition metal, so the `poc` override and the
+open-shell transition-metal SCF recipe are no longer reachable under MNDO.
 
 ### 13. MNDO/d is evaluated with the pre-2019 physical constants -- RESOLVED
 
@@ -889,11 +899,13 @@ charges plus the one-centre s-p hybridisation term
 ZINDO/S engine here use, and what every other suite in this file compares.
 
 Those are two different definitions of the dipole in a zero-differential-overlap
-model, not a right and a wrong one, and on CH4 they differ by 0.23 D. Matching
-MolDS needs contracted-Gaussian position integrals, which is the same machinery
-the Molden export needs, so the two belong together. Until then these suites
-compare everything **except** the dipole, and `CndoIndoResult::dipole_debye` is
-documented as the NDDO form.
+model, not a right and a wrong one, and they can differ a great deal: by
+0.23 D on the CH4 geometry above, and on HCN in sign as well as size (xndo-rs
+-2.47 D, MolDS +5.99 D, measured in the phase-2 inspection of v1.0.0).
+Matching MolDS would need contracted-Gaussian position integrals in the
+energy engines. These suites therefore compare everything **except** the
+dipole, and `CndoIndoResult::dipole_debye` is documented as the NDDO form.
+A CNDO/2 or INDO dipole from this crate is not comparable with MolDS's.
 
 ### 25. An open shell's unpaired electron was being assigned by the guess
 
@@ -1036,20 +1048,124 @@ F-S is one of the fifteen it does not, so SF6 is outside the published model
 rather than a case this engine fails; `mindo3_molecules` reads the shipped table
 and filters on it, rather than listing exclusions by hand.
 
-### 15. Element coverage is currently partial, and is not yet gated
+### 27. ZINDO/S transition metals: what the reference model is, and three things to know about OpenMOPAC's INDO
+
+xndo-rs 1.0.0 implements OpenMOPAC's 9-AO INDO/S branch (Ca, Sc-Cu, Y-Rh, Ag,
+Au) from `src/INDO/integral.F90` (`replsn`, `uform`, `dipol`) and
+`src/INDO/ovlp.F90` (`ovlap`). The suites `ZINDO/S transition metals` and
+`ZINDO/S transition-metal CIS` compare 26 closed-shell molecules: orbital
+spectra to 2.2e-5 eV, charges to 2.7e-6 e, CIS energies to 3.6e-5 eV, oscillator
+strengths to 2.1e-6 and state dipoles to 1.8e-4 D. Four properties of the
+reference shape what is compared.
+
+**(a) The model is not rotationally invariant.** `reimers_C.F90:22` hard-wires
+`ifroti = 0`, so `replsn` skips the one-centre "irregular" d integrals (Bacon
+and Zerner, Theor. Chim. Acta 53, 21 (1979)) that would make the d shell
+invariant under rotation, and no keyword turns them on. A transition-metal
+energy therefore changes when the molecule is turned. xndo-rs follows the
+reference: TiCl4 turned by Euler angles (31, 57, 113) degrees rises by 0.457432
+kcal/mol in xndo-rs and by 0.457433 kcal/mol in OpenMOPAC
+(`tests/zindo_transition_metals.rs`). Several molecules in the reference set are
+given turned, so the agreement is shown off-axis too. Main-group molecules are
+unaffected.
+
+**(b) MOPAC's dipole for an INDO transition-metal molecule is not INDO's.** The
+dipole MOPAC prints and writes to AUX comes from its generic
+`properties/dipole.F90`, which uses the NDDO hybrid constants `dd`/`ddp` and
+reads the d block in the NDDO AO order (x2-y2, xz, z2, yz, xy). INDO stores d in
+the order z2, x2-y2, xy, xz, yz. On CaO the printed dipole is 7.74 D where
+INDO's own matrix (`dipol`, used by its CI) gives 9.19 D. The ground-state TM
+suite therefore does not compare dipoles; the INDO one-centre p-d dipole
+integrals are checked through the CIS state dipoles instead, which MOPAC
+computes with `dipol`. (For main-group molecules the two coincide, which is why
+the s/p ZINDO/S dipole matched.)
+
+**(c) MOPAC's core-core repulsion between two transition metals uses a stale
+value.** In `replsn`, the weighted gamma `gav` of a pair where both atoms have d
+shells is formed inside the `nbf(i) == 9` block from `f0(1, 2)`, but `f0(1, 2)`
+is only assigned afterwards, in the `nbf(j) == 9` block; the value used is left
+over from the previous pair in the loop, so it depends on the atom order. The
+Fock matrix is not affected (the nuclear-attraction terms are formed after both
+blocks), so orbitals, charges and CIS agree; the total energy, and so MOPAC's
+heat of formation, is wrong for any molecule with two or more transition
+metals. xndo-rs uses the symmetric weighted gamma. Evidence: stretching Cu2Cl2
+(Cu-Cu 2.4 -> 2.6 A) changes MOPAC's heat of formation by 74.21 kcal/mol and the
+xndo-rs total energy by 22.88; the difference, 51.33 kcal/mol, is exactly the
+change of `Z_i Z_j fracs_i (1 - fracs_j) [F0(sd) - gamma1(F0ss, F0dd, R)]`
+evaluated by hand. Total energies are not compared for ZINDO/S in any case
+(item 10).
+
+**(d) An ion's state dipole depends on the origin.** xndo-rs reports it about
+the centre of mass; MOPAC's INDO CI uses the coordinate origin. The ions of the
+TM set are centred on the metal, where the two coincide.
+
+### 28. ZINDO/S converged onto an RHF saddle on Co(CO)3NO -- RESOLVED
+
+With the A-DIIS/CDIIS default, xndo-rs converged Co(CO)3NO (turned geometry of
+the TM set) to a solution 0.069 eV above OpenMOPAC's, with charges off by 0.055
+e. Both accelerators reached the same point: it is a genuine stationary point of
+the RHF energy, but a saddle -- the orbital Hessian has a negative eigenvalue.
+The RHF engine now runs the same internal stability test as the UHF engines
+(`scf_accel::rhf_instability_escape`, restricted to closed-shell rotations) and
+reconverges from below the saddle; it then lands on OpenMOPAC's solution
+(energy -2447.090614979 eV; charges to 2.7e-6 e).
+
+### 29. CDIIS threw the SCF back out after it had converged -- RESOLVED
+
+Under tight tolerances (`p_tol` 1e-10) MnO4-, CrO2Cl2, Fe(CO)5, Ni(CO)4, RuO4,
+VOCl3 and Co(CO)3NO reached a density error of 1e-10 and were then thrown back
+to 1e-4 or worse, over and over, until the iteration limit. The DIIS linear
+solve pivoted on an absolute threshold, so near convergence (|E|^2 ~ 1e-20)
+it never recognised a singular Gram matrix and returned huge coefficients.
+The Gram block is now scaled to O(1) before the solve and the oldest vectors are
+dropped while it is singular. None of the 196 main-group reference molecules
+changed: all six suites give the same energies to 1e-7 eV under tight
+tolerances before and after.
+
+### 30. Some open-shell transition-metal molecules stop at an aufbau saddle
+
+On TiOH (doublet) the UHF stability test finds a negative orbital-Hessian
+eigenvalue (-0.012 eV/rad^2) and the unrelaxed escape lowers the energy by
+3.8e-4 eV, but every reconvergence returns to the same solution: the lower
+determinant does not satisfy the aufbau principle, which Roothaan iterations
+impose. The ground state is then a saddle of the UHF energy, and UCIS refuses
+to report states (its lowest root is negative, -0.0015 eV) instead of reporting
+them silently. There is no oracle for this case: MOPAC's INDO treats open
+shells as ROHF. Since the phase-5 fix in v1.0.0 the escape descends along the
+orbital-rotation gradient before reconverging, which reaches the lower
+solution on the TiH2 case that motivated it; a linear TiOH doublet now gives
+positive UCIS roots. The mechanism can still leave a saddle, and some bent
+open-shell metal species do not converge at all: `docs/limitations.md`.
+
+### 31. MINDO/3 isolated open-shell atoms with p holes are not compared with MOPAC7
+
+The phase-2 inspection of v1.0.0 ran MINDO/3 on isolated atoms against
+MOPAC7 1.15. C, N, Si, H and C+ agree. Atoms whose beta p shell is partly
+filled -- O, F, Cl, S and O- -- differ by 36 to 64 kcal/mol: the O triplet
+is 83.081 kcal/mol here and 136.458 in MOPAC7. MOPAC7 reports
+`<S**2> = 1.810436` for that triplet, below the 2.0 that any single UHF
+triplet determinant must reach, so its state is not one UHF determinant (it
+spreads the beta electron over the degenerate p orbitals). xndo-rs returns
+the proper triplet determinant, about 2.3 eV lower. The difference is MOPAC7's
+handling of exactly degenerate open shells, not the MINDO/3 Hamiltonian; the
+MINDO/3 suite contains molecules only, where no such degeneracy arises.
+
+### 15. Element coverage is partial for MNDO and MNDO/d
 
 The MNDO reference set covers 19 elements (Al B Be Br C Cl F Ge H I Li Mg N Na O
-P S Si Zn) of the 57 that have usable MNDO parameters -- though see item 16: eight
-of the remaining ones are transition metals MOPAC will not run under MNDO at all.
-MNDO/d covers 17 of 22. The
-plan's CSV-driven coverage assertion — every parameterised element appears in the
-set, or is listed with a reason — is **not** implemented yet, because asserting
-it today would mean writing 39 exemptions, which documents nothing. The suite
-asserts the weaker properties that are meaningful now: at least ten elements, at
-least one open-shell row, at least one cation and one anion.
+P S Si Zn) of the 43 that MNDO accepts once the fourteen elements of item 16
+are excluded.
+MNDO/d covers 17 of 22. The ZINDO/S sets cover every element the method
+accepts (the 19 transition metals of item 27 included). A CSV-driven gate --
+every parameterised element appears in a set, or is listed with a reason -- is
+not implemented, because for MNDO it would be a list of 39 exemptions. The
+suite asserts what is meaningful: a minimum element count per suite, at least
+one open-shell row, and at least one cation and one anion.
 
-Expanding the sets to full element coverage is remaining work, and that is when
-the CSV-driven gate should go in.
+In v1.0.0 the MNDO and MNDO/d elements outside the reference sets are
+therefore checked only through the parameter-provenance tests (the values are
+OpenMOPAC's), not against an oracle calculation. That is a stated limitation
+of this release.
 
 ---
 
@@ -1094,57 +1210,54 @@ re-parses both sides and compares.
 
 ## (e) Validation outcome
 
-### MNDO - enforced
-
-51 molecules, **295 independent points**, against OpenMOPAC 23.2.5.
-
-| quantity | comparisons | worst deviation | at | floor |
-| --- | ---: | ---: | --- | ---: |
-| heat of formation | 51 | **1.227e-3 kcal/mol** | germane | 2.0e-3 |
-| atomic charge | 176 | **4.992e-5 e** | ch2_triplet | 5.0e-4 |
-| frontier orbital | 88 | **4.350e-5 eV** | zncl2 LUMO | 1.5e-3 |
-| dipole component | 153 | **6.969e-5 D** | licl | 1.5e-3 |
-
-### MNDO/d - enforced
-
-37 molecules, **222 independent points**.
-
-| quantity | comparisons | worst deviation | at | floor |
-| --- | ---: | ---: | --- | ---: |
-| heat of formation | 37 | **7.421e-2 kcal/mol** | benzene | 1.0e-1 |
-| atomic charge | 136 | **3.674e-4 e** | silane | 5.0e-4 |
-| frontier orbital | 66 | **9.095e-4 eV** | sf6 LUMO | 1.5e-3 |
-| dipole component | 111 | **9.489e-4 D** | so2 | 1.5e-3 |
-
-The heat-of-formation floor is an order of magnitude looser than MNDO's, and
-deliberately so: it is bounding open item 13, a **named and understood** model
-difference whose residual is per-pair and grows with size (2.25e-3 kcal/mol for
-H2, 7.42e-2 for benzene). It is not absorbing an unexplained disagreement. When
-item 13 is resolved this floor comes down to MNDO's.
-
-Every floor in both tables is set from the measurement, a little above it,
-rather than from what would be nice. Raising one requires the measurement that
+Measured by `cargo test --release --test oracle_matrix -- --nocapture` for
+v1.0.0. Every floor is set from the measurement, a little above it, rather
+than from what would be nice; raising one requires the measurement that
 justifies it in the same commit, naming the deviation bucket.
 
-### ZINDO/S - enforced
+| suite (oracle) | molecules | points | quantity | worst deviation | at | floor |
+| --- | ---: | ---: | --- | ---: | --- | ---: |
+| MNDO (OpenMOPAC 23.2.5) | 51 | 309 | heat of formation | 1.209e-3 kcal/mol | germane | 2.0e-3 |
+| | | | atomic charge | 4.010e-6 e | germane | 5.0e-5 |
+| | | | frontier orbital | 5.327e-6 eV | methane HOMO | 1.0e-4 |
+| | | | dipole component | 2.880e-6 D | licl | 5.0e-5 |
+| MNDO/d (OpenMOPAC 23.2.5) | 37 | 230 | heat of formation | 9.014e-4 kcal/mol | h2s | 2.0e-3 |
+| | | | atomic charge | 1.138e-6 e | ph3 | 5.0e-5 |
+| | | | frontier orbital | 9.093e-6 eV | h2s LUMO | 1.0e-4 |
+| | | | dipole component | 3.873e-6 D | hcl | 5.0e-5 |
+| ZINDO/S, s/p elements (OpenMOPAC 23.2.5) | 41 | 489 | atomic charge | 8.354e-7 e | ccl4 | 5.0e-5 |
+| | | | orbital spectrum | 2.433e-5 eV | benzene | 1.0e-4 |
+| | | | dipole component | 1.902e-6 D | o3 | 5.0e-5 |
+| ZINDO/S CIS, s/p elements | 24 | 322 | excitation energy | 1.921e-5 eV | n2 | 1.0e-4 |
+| | | | oscillator strength | 2.001e-6 | ph3 | 2.0e-5 |
+| | | | state dipole | 4.596e-6 D | hcn | 5.0e-5 |
+| ZINDO/S, transition metals (OpenMOPAC 23.2.5) | 26 | 758 | atomic charge | 2.646e-6 e | co(co)3no | 5.0e-5 |
+| | | | orbital spectrum | 2.147e-5 eV | co(co)3no | 1.0e-4 |
+| ZINDO/S CIS, transition metals | 26 | 405 | excitation energy | 3.575e-5 eV | co(co)3no | 1.0e-4 |
+| | | | oscillator strength | 2.134e-6 | aucl | 2.0e-5 |
+| | | | state dipole | 1.783e-4 D | co(co)3no | 3.0e-4 |
+| CNDO/2 (MolDS 0.3.1) | 17 | 270 | atomic charge | 1.201e-7 e | so2 | 5.0e-5 |
+| | | | orbital spectrum | 1.338e-5 eV | benzene | 2.0e-4 |
+| | | | total energy | 3.464e-4 eV | benzene | 1.0e-3 |
+| | | | core repulsion | 4.349e-4 eV | benzene | 1.0e-3 |
+| INDO (MolDS 0.3.1) | 14 | 208 | atomic charge | 1.221e-7 e | benzene | 5.0e-5 |
+| | | | orbital spectrum | 1.776e-5 eV | benzene | 2.0e-4 |
+| | | | total energy | 4.216e-4 eV | benzene | 1.0e-3 |
+| | | | core repulsion | 4.349e-4 eV | benzene | 1.0e-3 |
+| MINDO/3 (MOPAC7 1.15) | 36 | 611 | heat of formation | 6.011e-5 kcal/mol | benzene | 2.0e-4 |
+| | | | atomic charge | 5.926e-5 e | silane | 1.0e-4 |
+| | | | frontier orbital | 9.232e-5 eV | no | 2.0e-4 |
+| | | | total energy | 6.535e-6 eV | ethene | 5.0e-5 |
+| | | | core repulsion | 7.711e-6 eV | ccl4 | 5.0e-5 |
 
-39 molecules compared (benzene and bh are in `KNOWN`, items 18 and 19), **418
-independent points**.
-
-| quantity | comparisons | worst deviation | at | floor |
-| --- | ---: | ---: | --- | ---: |
-| orbital spectrum | 332 | **3.412e-4 eV** | cs2 | 1.0e-3 |
-| atomic charge | 125 | **1.336e-4 e** | cs2 | 5.0e-4 |
-
-The orbital-spectrum check compares *every* eigenvalue the oracle printed, not
-just the frontier pair, which is the strongest convention-free comparison
-available for a method with no atomic heat terms. That this agrees to 3.4e-4 eV
-across 39 molecules is what establishes that the two ZINDO/S defects found
-earlier (items 3 and 3b) are fixed.
-
-Neither `KNOWN` entry is an accepted disagreement. Both are open defects with a
-named cause, recorded so the suite states them rather than hiding them, and both
-are to be fixed at the root.
+The remaining heat-of-formation residuals of MNDO and MNDO/d are MOPAC's
+B-integral branch (item 21). The CNDO/2 and INDO energy residuals are MolDS's
+printed precision and physical constants (item 24). The transition-metal CIS
+state-dipole floor is looser because MOPAC writes those dipoles to fewer
+digits and measures them about the coordinate origin, which item 27 (d)
+explains. The orbital-spectrum checks compare every eigenvalue the oracle
+printed, not only the frontier pair. Items 18 and 19 (benzene and BH) are
+resolved and are part of the counts above.
 
 ### Deviation buckets
 

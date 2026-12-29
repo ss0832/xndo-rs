@@ -165,7 +165,7 @@ fn factorial(n: u64) -> f64 {
 }
 
 /// GaussLegendre nodes and weights on `[a, b]` (nodes computed by Newton iteration).
-fn gauss_legendre_mapped(n: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn gauss_legendre_mapped(n: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
     let (nodes, weights) = gauss_legendre(n);
     let mid = 0.5 * (a + b);
     let half = 0.5 * (b - a);

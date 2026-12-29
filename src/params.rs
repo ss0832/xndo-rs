@@ -143,6 +143,12 @@ pub struct NddoParameters {
     pub constants: ModelConstants,
 }
 
+/// Atomic numbers OpenMOPAC 23.2.5 refuses under MNDO although its parameter
+/// table has rows for them (`models/refer.F90`: no MNDO reference): Sc, Ti, V,
+/// Cr, Fe, Co, Ni, Cu, Zr, Mo, Pd, Ag, Cd, Pt.
+pub(crate) const MNDO_UNREFERENCED: [u8; 14] =
+    [21, 22, 23, 24, 26, 27, 28, 29, 40, 42, 46, 47, 48, 78];
+
 impl NddoParameters {
     /// Load the OpenMOPAC-v23.2.5 MNDO parameter set.
     pub fn mndo() -> Result<Self> {
@@ -260,6 +266,29 @@ impl NddoParameters {
             // OpenMOPAC records with Z >= 100 are not chemical elements and
             // are intentionally not loaded.
             if z >= 100 {
+                continue;
+            }
+            // Nor are the rows OpenMOPAC labels `Z<number>` below 100 (87 and
+            // 90 in the MNDO table): they are internal storage slots, row 90 holds
+            // an old silicon set, and OpenMOPAC refuses those atomic numbers. A
+            // row with real-looking numbers there would otherwise be read as
+            // francium or thorium and run silently.
+            if let Some(c_sym) = t.col("sym") {
+                let sym = row[c_sym].trim();
+                if sym.len() > 1
+                    && sym.starts_with('Z')
+                    && sym[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    continue;
+                }
+            }
+            // MOPAC refuses these elements under MNDO ("DATA ARE NOT AVAILABLE
+            // FOR ELEMENT NO."): its table holds numbers for them, d exponents
+            // included, but no published MNDO reference, so they cannot be
+            // checked against the oracle or traced to a source. They are not
+            // loaded, and asking for one is a missing-element error, as it is
+            // in MOPAC (tests/data/ORACLE_NOTES.md item 16).
+            if method == Method::Mndo && MNDO_UNREFERENCED.contains(&z) {
                 continue;
             }
             let get = |n: &str| t.f64_at(row, ci[n]);
@@ -791,8 +820,8 @@ mod tests {
         assert_eq!(s.n_orb, 4);
         assert!(s.onecenter.is_none());
         // All additive terms and separations finite and positive.
-        for i in 1..=9 {
-            assert!(s.po[i].is_finite(), "po[{i}] not finite");
+        for (i, po) in s.po.iter().enumerate().skip(1).take(9) {
+            assert!(po.is_finite(), "po[{i}] not finite");
         }
         assert!(s.po[1] > 0.0 && s.po[2] > 0.0 && s.po[3] > 0.0);
         assert!(s.ddp[2] > 0.0 && s.ddp[3] > 0.0);

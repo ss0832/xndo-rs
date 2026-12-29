@@ -1,5 +1,75 @@
 # Changelog
 
+## 1.0.0
+
+The final feature set: no features will be added after 1.0.0. This release
+fixes the defects found in six rounds of independent inspection of 0.3.0 and
+adds what the requester asked for (ZINDO/S transition metals, the SCF aids
+that were ignored, and a selectable open-shell search). `docs/limitations.md`
+lists what is known and was not removed.
+
+### Added
+
+- ZINDO/S transition metals: Ca, Sc-Cu, Y-Rh, Ag and Au with the 9-AO
+  basis, for ground states, RHF-CIS, UCIS and their gradients and Hessians;
+  checked against OpenMOPAC 23.2.5 on 26 molecules.
+- `level_shift_ev` and `damping` act in every engine (they were ignored by
+  CNDO/2, INDO, MINDO/3 and ZINDO/S), and ZINDO/S takes the d-orbital penalty.
+- `open_shell_search` (`Standard`, the default and the behaviour of 0.3.0, or
+  `Extended`) in Rust, Python, ASE and the CLI (`--open-shell-search`).
+- `CiContribution::channel` and Python `dominant_channels`: the spin channel
+  of each dominant UCIS excitation.
+
+### Changed (visible to users of 0.3.0)
+
+- ZINDO/S geometry optimization is refused (the INDO/S surface has no
+  physical minimum; OpenMOPAC refuses it too). `api_methods()["optimize"]`
+  no longer lists ZINDO/S.
+- MNDO refuses Sc, Ti, V, Cr, Fe, Co, Ni, Cu, Zr, Mo, Pd, Ag, Cd and Pt,
+  which OpenMOPAC 23.2.5 refuses; their values had no reference.
+- Molden files write orbital energies in Hartree (`Ene=`), as the format
+  defines; 0.3.0 wrote eV.
+- The ion dipole is taken about the centre of mass, as MOPAC does.
+- Open-shell diatomic UHF Hessians are computed for every method (ZINDO/S
+  refused them all).
+- Errors where 0.3.0 returned something quietly: a CIS window that splits a
+  degenerate set, `n_states = 0`, empty excitation spaces, RHF-CIS on a UHF
+  reference, invalid SCF settings (zero, negative or NaN tolerances,
+  `max_scf = 0`), `hessian_cutoff` outside MNDO, NaN or infinite coordinates,
+  overlapping atoms, non-integer charges, positions that are not `(N, 3)`
+  in Python, CLI flags given to commands that ignore them, a licence filter
+  that matches nothing.
+- `Molecule` charge and multiplicity reach every engine; `with_multiplicity(0)`
+  is an error instead of 1.
+- Element symbols follow IUPAC up to Z = 118 (Z >= 98 were MOPAC pseudo-atom
+  labels).
+- CNDO/2, INDO and MINDO/3 Hessians honour `hessian_memory_mb`.
+
+### Fixed (values that were wrong without an error)
+
+- UHF stopping on saddles or higher solutions: NO2 1.3 kcal/mol above MOPAC;
+  TiH2 72 meV jumps; the stability escape now descends before reconverging.
+- SCF convergence accepted before self-consistency (CuO 1e-5 eV); a zero-error
+  start that froze DIIS and faked convergence (Fe3 16.8 eV too high).
+- CNDO/2 and INDO gradients and Hessians with a bond on the z-axis (CO2 bend
+  226 instead of 570 cm-1).
+- MNDO with noble gases (up to 10 kcal/mol), MNDO Z=90 read from a MOPAC
+  storage slot, far-apart MNDO pairs giving NaN overlaps.
+- STO-6G 4s and 4p coefficients (Molden files of fourth-row atoms), the
+  ZINDO/S d contraction normalization in Molden files, the ZINDO/S ground
+  dipole conversion.
+- Analytic Hessians of molecules with degenerate orbitals; UHF CPHF that did
+  not converge; Hessian failures on open-shell diatomics depending on
+  orientation; CDIIS scale dependence.
+- Python and ASE truncating non-integer inputs, ignored ASE settings, CLI
+  panics and ignored `--no-diis`.
+
+### Licensing
+
+- Licence texts for the pyo3 crates, faer's own MIT notice and twelve crates
+  that ship none, collected with every feature enabled; the wheel no longer
+  scatters documents into `site-packages`.
+
 ## 0.3.0
 
 `docs/v0.3.0-delivery.md` is the full record, including what was planned and

@@ -7,9 +7,10 @@
 //! `xndo-rs` is a Rust implementation framework for legacy NDO-family
 //! semiempirical molecular-orbital methods.  Numerical engines included in
 //! this release are CNDO/2, ground-state INDO, MNDO, MNDO/d, and MINDO/3
-//! (RHF/UHF with analytic derivatives), and the s/p branch of Zerner INDO/S
-//! (ZINDO/S; RHF/UHF derivatives, spin-adapted RHF-CIS, and spin-orbital UCIS
-//! properties and state-specific derivatives).
+//! (RHF/UHF with analytic derivatives), and Zerner INDO/S (ZINDO/S) for the
+//! main-group elements and the transition metals of OpenMOPAC's table (RHF/UHF
+//! derivatives, spin-adapted RHF-CIS, and spin-orbital UCIS properties and
+//! state-specific derivatives).
 //!
 //! Additional historical method names are registered so that their eventual
 //! implementations have a stable API: CNDO/1, INDO/1, INDO/2, ZINDO/1,
@@ -85,7 +86,8 @@ pub use optimizer::{optimize, OptOptions, OptResult, OptStep};
 pub use orbitals::OrbitalEnergies;
 pub use params::{NddoElement, NddoParameters, PairParams};
 pub use scf::{
-    run_nddo_with_parameters, NddoCalculator, NddoOptions, NddoResult, Reference, ScfAccelerator,
+    run_nddo_with_parameters, NddoCalculator, NddoOptions, NddoResult, OpenShellSearch, Reference,
+    ScfAccelerator,
 };
 pub use system::{symbol_to_z, z_to_symbol, Atom, Molecule};
 pub use xndo::{

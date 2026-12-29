@@ -135,11 +135,8 @@ mod tests {
         // Bond along +z: local == global (identity p block up to MOPAC's frame).
         let rot = Rotation::<f64>::build([0.0, 0.0, 2.0], true);
         // R must be orthogonal: rows orthonormal.
-        for i in 0..3 {
-            let mut norm = 0.0;
-            for j in 0..3 {
-                norm += rot.p[i][j] * rot.p[i][j];
-            }
+        for (i, row) in rot.p.iter().enumerate() {
+            let norm: f64 = row.iter().map(|v| v * v).sum();
             assert!((norm - 1.0).abs() < 1e-10, "p row {i} not unit: {norm}");
         }
     }
@@ -147,11 +144,8 @@ mod tests {
     #[test]
     fn d_rotation_is_orthonormal() {
         let rot = Rotation::<f64>::build([0.7, -0.4, 1.1], true);
-        for i in 0..5 {
-            let mut norm = 0.0;
-            for j in 0..5 {
-                norm += rot.d[i][j] * rot.d[i][j];
-            }
+        for (i, row) in rot.d.iter().enumerate() {
+            let norm: f64 = row.iter().map(|v| v * v).sum();
             assert!((norm - 1.0).abs() < 1e-9, "d row {i} not unit: {norm}");
         }
         // Orthogonality of two distinct d rows.

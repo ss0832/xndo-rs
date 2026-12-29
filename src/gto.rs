@@ -232,7 +232,7 @@ fn spherical_rows(l: usize) -> &'static [&'static [f64]] {
 /// is the basis every engine here actually uses: five d functions, not six.
 ///
 /// The Cartesian block is computed first and contracted on both sides with
-/// [`spherical_transform`].
+/// the rows of `spherical_rows`.
 pub fn spherical_overlap_matrix(shells: &[Shell]) -> Matrix {
     let transforms: Vec<&'static [&'static [f64]]> =
         shells.iter().map(|s| spherical_rows(s.l)).collect();

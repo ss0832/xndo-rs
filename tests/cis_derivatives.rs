@@ -134,7 +134,7 @@ fn unrestricted_cis_state_gradient_matches_reconverged_energy_differences() {
         max_error = max_error.max((predicted - finite_difference).abs());
     }
     eprintln!("ZINDO/S UCIS state-gradient max error={max_error:.3e} eV/Bohr");
-    assert!(max_error < 5.0e-4, "UCIS gradient error {max_error:.6e}");
+    assert!(max_error < 2.0e-6, "UCIS gradient error {max_error:.6e}");
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn unrestricted_cis_gradients_cover_nh2_and_ho2_radicals() {
         }
         eprintln!("ZINDO/S {name} UCIS state-gradient max error={max_error:.3e} eV/Bohr");
         assert!(
-            max_error < 6.0e-4,
+            max_error < 3.0e-6,
             "{name} UCIS gradient error {max_error:.6e}"
         );
     }
@@ -246,7 +246,7 @@ fn unrestricted_cis_state_hessian_matches_analytic_gradient_differences() {
         }
     }
     eprintln!("ZINDO/S UCIS state-Hessian max error={max_error:.3e} eV/Bohr2");
-    assert!(max_error < 8.0e-4, "UCIS Hessian error {max_error:.6e}");
+    assert!(max_error < 1.0e-5, "UCIS Hessian error {max_error:.6e}");
 }
 
 fn displace(mol: &mut Molecule, coordinate: usize, delta: f64) {
@@ -306,7 +306,7 @@ fn singlet_and_triplet_cis_state_gradients_match_reconverged_energy_differences(
             "ZINDO/S {} CIS state-gradient max error={max_error:.3e} eV/Bohr",
             spin.as_str()
         );
-        assert!(max_error < 3.0e-4, "CIS gradient error {max_error:.6e}");
+        assert!(max_error < 1.0e-5, "CIS gradient error {max_error:.6e}");
     }
 }
 
@@ -347,6 +347,6 @@ fn singlet_and_triplet_cis_state_hessians_match_analytic_gradient_differences() 
             "ZINDO/S {} CIS state-Hessian max error={max_error:.3e} eV/Bohr2",
             spin.as_str()
         );
-        assert!(max_error < 5.0e-4, "CIS Hessian error {max_error:.6e}");
+        assert!(max_error < 2.0e-4, "CIS Hessian error {max_error:.6e}");
     }
 }

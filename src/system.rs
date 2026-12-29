@@ -41,8 +41,10 @@ impl Molecule {
         self
     }
 
+    /// Set the spin multiplicity `2S + 1`. Zero is stored as given and
+    /// refused by every engine, as the same value in the options is.
     pub fn with_multiplicity(mut self, multiplicity: usize) -> Self {
-        self.multiplicity = multiplicity.max(1);
+        self.multiplicity = multiplicity;
         self
     }
 
@@ -102,6 +104,153 @@ impl Molecule {
     }
 }
 
+/// Smallest interatomic distance, in Bohr, below which two atoms are treated as
+/// sitting on the same point. Every engine's two-centre integrals and core-core
+/// terms are singular there, so the calculation is refused rather than returning
+/// whatever a singular formula happens to evaluate to.
+pub(crate) const COINCIDENT_ATOMS_BOHR: f64 = 1.0e-6;
+
+impl Molecule {
+    /// The checks every engine applies to its input geometry before it builds a
+    /// basis: at least one atom, finite coordinates, a finite charge, and no two
+    /// atoms on the same point.
+    pub(crate) fn validate_geometry(&self) -> Result<()> {
+        if self.atoms.is_empty() {
+            return Err(XndoError::InvalidInput("molecule has no atoms".to_string()));
+        }
+        for (i, atom) in self.atoms.iter().enumerate() {
+            let p = atom.position;
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return Err(XndoError::InvalidInput(format!(
+                    "atom {i} has a non-finite coordinate"
+                )));
+            }
+        }
+        for i in 0..self.atoms.len() {
+            for j in i + 1..self.atoms.len() {
+                let d = (self.atoms[j].position - self.atoms[i].position).norm();
+                if d < COINCIDENT_ATOMS_BOHR {
+                    return Err(XndoError::InvalidInput(format!(
+                        "coincident atoms {i} and {j}"
+                    )));
+                }
+            }
+        }
+        if !self.charge.is_finite() {
+            return Err(XndoError::InvalidInput(format!(
+                "molecular charge must be finite, got {}",
+                self.charge
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Reconcile the charge and multiplicity carried by a [`Molecule`] with the ones
+/// carried by an engine's options.
+///
+/// Each side counts as set when it differs from its default (charge 0,
+/// multiplicity 1). A value set on only one side is used; both set and different
+/// is an error. Every engine goes through this, so the same `Molecule` describes
+/// the same electronic state whichever method runs it.
+pub(crate) fn resolve_charge_multiplicity(
+    molecule: &Molecule,
+    option_charge: f64,
+    option_multiplicity: usize,
+) -> Result<(f64, usize)> {
+    molecule.validate_geometry()?;
+    if !option_charge.is_finite() {
+        return Err(XndoError::InvalidInput(format!(
+            "charge must be finite, got {option_charge}"
+        )));
+    }
+    let charge = reconcile_scalar_metadata("charge", molecule.charge, option_charge, 0.0, 1.0e-12)?;
+    let multiplicity = reconcile_usize_metadata(
+        "multiplicity",
+        molecule.multiplicity,
+        option_multiplicity,
+        1,
+    )?;
+    if multiplicity < 1 {
+        return Err(XndoError::InvalidInput(
+            "multiplicity must be >= 1".to_string(),
+        ));
+    }
+    Ok((charge, multiplicity))
+}
+
+pub(crate) fn reconcile_scalar_metadata(
+    name: &str,
+    molecule_value: f64,
+    option_value: f64,
+    default: f64,
+    tolerance: f64,
+) -> Result<f64> {
+    let molecule_set = (molecule_value - default).abs() > tolerance;
+    let option_set = (option_value - default).abs() > tolerance;
+    if molecule_set && option_set && (molecule_value - option_value).abs() > tolerance {
+        return Err(XndoError::InvalidInput(format!(
+            "conflicting {name}: molecule={molecule_value}, options={option_value}"
+        )));
+    }
+    Ok(if option_set {
+        option_value
+    } else {
+        molecule_value
+    })
+}
+
+pub(crate) fn reconcile_usize_metadata(
+    name: &str,
+    molecule_value: usize,
+    option_value: usize,
+    default: usize,
+) -> Result<usize> {
+    let molecule_set = molecule_value != default;
+    let option_set = option_value != default;
+    if molecule_set && option_set && molecule_value != option_value {
+        return Err(XndoError::InvalidInput(format!(
+            "conflicting {name}: molecule={molecule_value}, options={option_value}"
+        )));
+    }
+    Ok(if option_set {
+        option_value
+    } else {
+        molecule_value
+    })
+}
+
+/// Mass-weighted centre of the molecule (Bohr), with OpenMOPAC's atomic masses.
+///
+/// A charged molecule's dipole depends on the origin it is measured from, so it
+/// is reported about this point, which is where OpenMOPAC measures it: shifting
+/// the molecule rigidly then leaves the reported dipole unchanged.
+pub(crate) fn center_of_mass(molecule: &Molecule) -> Vec3 {
+    let table = crate::data_tables::element_data_cached();
+    let mut total = 0.0;
+    let mut c = Vec3::zero();
+    for atom in &molecule.atoms {
+        let m = table.get(atom.z as usize).map(|e| e.mass).unwrap_or(0.0);
+        c += atom.position * m;
+        total += m;
+    }
+    if total > 0.0 {
+        c * (1.0 / total)
+    } else {
+        Vec3::zero()
+    }
+}
+
+/// Move a dipole measured about the coordinate origin to the centre of mass:
+/// `mu_c = mu_0 - Q R_c`, with `Q` the net charge in e. A no-op for a neutral
+/// molecule, whose dipole does not depend on the origin.
+pub(crate) fn dipole_about_center_of_mass(molecule: &Molecule, net_charge: f64, mu: Vec3) -> Vec3 {
+    if net_charge.abs() < 1.0e-8 {
+        return mu;
+    }
+    mu - center_of_mass(molecule) * net_charge
+}
+
 fn parse_f64(token: &str, line: usize) -> Result<f64> {
     token.parse::<f64>().map_err(|_| XndoError::Parse {
         line,
@@ -111,9 +260,11 @@ fn parse_f64(token: &str, line: usize) -> Result<f64> {
 
 pub fn symbol_to_z(sym: &str) -> Option<u8> {
     if let Ok(z) = sym.parse::<u8>() {
-        if (1..=107).contains(&z) {
-            return Some(z);
-        }
+        // Atomic numbers 1 to 118, as the symbols.
+        return (1..=118).contains(&z).then_some(z);
+    }
+    if sym.trim().is_empty() {
+        return None;
     }
     let s = normalize_symbol(sym);
     ELEMENTS
@@ -141,12 +292,31 @@ fn normalize_symbol(sym: &str) -> String {
     }
 }
 
-pub const ELEMENTS: [&str; 108] = [
+/// IUPAC element symbols, indexed by atomic number (1 to 118).
+///
+/// Until v1.0.0 the entries from 98 on were MOPAC's internal pseudo-atom
+/// labels ("Mi", "XX", "Tv", ...), so "Cf" was refused and "Mi" read as Z=98.
+pub const ELEMENTS: [&str; 119] = [
     "", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
     "Cl", "Ar", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge",
     "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd",
     "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd",
     "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
     "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm",
-    "Bk", "Mi", "XX", "+3", "-3", "Cb", "++", "+", "--", "-", "Tv",
+    "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn",
+    "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
 ];
+
+/// Bounded proof (`cargo kani`): every atomic number maps to a symbol or to
+/// nothing, without indexing out of the table.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn z_to_symbol_is_total() {
+        let z: u8 = kani::any();
+        let symbol = z_to_symbol(z);
+        assert!(symbol.is_some() == (1..=118).contains(&z));
+    }
+}

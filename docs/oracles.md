@@ -18,7 +18,7 @@ binaries present.
 
 ## What is compared
 
-2415 independent scalar comparisons over 220 molecules. Per method:
+3602 independent scalar comparisons over 272 molecules (1.0.0). Per method:
 heat of formation or total energy, core-core repulsion where the oracle reports
 it separately, Mulliken charges, the frontier orbital pair or the whole orbital
 spectrum, dipole components, and for ZINDO/S CIS the excitation energy,
@@ -32,7 +32,7 @@ The harness computes the count, and a meta-test asserts every method clears
 fifty from at least twelve molecules.
 
 `VALIDATION_STATUS.md` has the per-method table.
-`tests/data/ORACLE_NOTES.md` has twenty-six numbered items covering every
+`tests/data/ORACLE_NOTES.md` has thirty-one numbered items covering every
 convention, oracle limitation and defect the comparison turned up.
 
 ## How disagreements are handled
@@ -63,8 +63,9 @@ Stated because a limitation that is not written down looks like coverage:
 - MolDS's input deck has no total-charge keyword, so the CNDO/2 and INDO suites
   contain no ions.
 - MolDS and this crate use different definitions of the dipole in a
-  zero-differential-overlap model -- 0.23 D apart on CH4 -- so those two suites
-  compare everything except the dipole.
+  zero-differential-overlap model -- 0.23 D apart on CH4, and opposite in sign
+  on HCN (-2.47 D here, +5.99 D in MolDS) -- so those two suites compare
+  everything except the dipole.
 - MOPAC7 assumes internal coordinates for three atoms or fewer, rebuilds its own
   Cartesian frame from a Z-matrix, rejects Cartesian input whose first three
   atoms are collinear, and stops on any bond under 0.8 A. Each is worked around

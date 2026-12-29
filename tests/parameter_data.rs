@@ -18,8 +18,9 @@ fn bundled_legacy_parameter_tables_parse() {
     assert_eq!(m3p.rows.len(), 40);
     // Seven since v0.3.0: `element_data.csv` was embedded but absent from the
     // catalog, the manifest and the notices, so nothing attributed or checked
-    // it. See tests/attribution.rs.
-    assert_eq!(cat.rows.len(), 7);
+    // it. See tests/attribution.rs. Ten since v1.0.0: the three bundled pair
+    // tables had no rows either.
+    assert_eq!(cat.rows.len(), 10);
 }
 
 #[test]

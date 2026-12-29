@@ -194,11 +194,13 @@ impl Method {
         }
     }
 
-    /// Public computational APIs that can execute this method in v0.2.4.
+    /// Public computational APIs that can execute this method.
     pub const fn api_names(self) -> &'static [&'static str] {
         match self {
             Self::Cndo2 | Self::Indo | Self::Mindo3 => &[
                 "single_point",
+                "orbital_energies",
+                "molden",
                 "gradient",
                 "forces",
                 "optimize",
@@ -207,17 +209,21 @@ impl Method {
             ],
             Self::Mndo | Self::MndoD => &[
                 "single_point",
+                "orbital_energies",
+                "molden",
                 "gradient",
                 "forces",
                 "optimize",
                 "hessian",
                 "frequencies",
             ],
+            // No "optimize": the ZINDO/S surface has no physical minimum.
             Self::ZindoS => &[
                 "single_point",
+                "orbital_energies",
+                "molden",
                 "gradient",
                 "forces",
-                "optimize",
                 "hessian",
                 "frequencies",
                 "excited_states",
@@ -235,16 +241,16 @@ impl Method {
             Self::Mndo => "native NDDO SCF; OpenMOPAC MNDO parameter set",
             Self::MndoD => "native spd NDDO SCF; OpenMOPAC MNDOD parameter set",
             Self::Mindo3 => "native RHF/UHF MINDO/3 with analytic ground-state derivatives; canonical main-group parameter set",
-            Self::ZindoS => "native RHF/UHF ground-state derivatives; spin-adapted RHF-CIS and spin-orbital UCIS properties and state derivatives for the s/p branch; transition-metal 9-AO branch is intentionally gated",
-            Self::Cndo1 => "canonical method registered; awaiting provenance-complete CNDO/1 parameter/integral set",
+            Self::ZindoS => "native RHF/UHF ground-state derivatives; spin-adapted RHF-CIS and spin-orbital UCIS properties and state derivatives; s/p main-group and 9-AO transition-metal branches of OpenMOPAC INDO/S",
+            Self::Cndo1 => "name registered only; no provenance-complete CNDO/1 parameter/integral set is bundled",
             Self::Cndo2 => "native MolDS-compatible CNDO/2 RHF/UHF engine with analytic ground-state derivatives; bundled GPL-3.0-or-later H/Li/C/N/O/S donor parameters",
             Self::Indo => "native MolDS-compatible ground-state INDO RHF/UHF engine with analytic derivatives for bundled H/Li/C/N/O parameters; intentionally distinct from ZINDO/S (INDO/S)",
-            Self::Indo1 => "canonical method registered; awaiting provenance-complete INDO/1 Slater-Condon parameter set",
-            Self::Indo2 => "canonical method registered; awaiting provenance-complete INDO/2 Slater-Condon parameter set",
-            Self::Zindo1 => "canonical Zerner ground-state model registered; built-in ZINDO/1 parameterization not yet shipped",
-            Self::Zindo2 => "canonical Zerner model registered; built-in ZINDO/2 parameterization not yet shipped",
-            Self::Mindo1 => "canonical MINDO/1 registered; complete validated pair parameterization not yet shipped",
-            Self::Mindo2 => "canonical MINDO/2 registered; complete validated pair parameterization not yet shipped",
+            Self::Indo1 => "name registered only; no provenance-complete INDO/1 Slater-Condon parameter set is bundled",
+            Self::Indo2 => "name registered only; no provenance-complete INDO/2 Slater-Condon parameter set is bundled",
+            Self::Zindo1 => "name registered only; no ZINDO/1 parameterization is bundled",
+            Self::Zindo2 => "name registered only; no ZINDO/2 parameterization is bundled",
+            Self::Mindo1 => "name registered only; no complete validated MINDO/1 pair parameterization is bundled",
+            Self::Mindo2 => "name registered only; no complete validated MINDO/2 pair parameterization is bundled",
             Self::Sindo => "SINDO1 registered; orthogonalization/pseudopotential parameter set not redistributed",
             Self::Msindo => "MSINDO registered; no complete openly redistributable parameter and Hamiltonian set is bundled",
             Self::Cndo3 => "no canonical CNDO/3 definition identified; use CNDO/1 or CNDO/2",
@@ -257,7 +263,7 @@ impl Method {
         match self.status() {
             MethodStatus::Native => format!("{} is native and should be dispatched by its engine", self),
             MethodStatus::Registered => format!(
-                "{} is registered in xndo-rs, but this release does not yet expose a complete executable numerical implementation: {}",
+                "{} is a registered name in xndo-rs with no executable numerical implementation: {}",
                 self, self.implementation_note()
             ),
             MethodStatus::NonCanonical => format!(

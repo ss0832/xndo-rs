@@ -157,7 +157,7 @@ def test_parameter_dataset_surface():
 def test_api_method_strings_are_discoverable():
     apis = xndo_rs.api_methods()
     assert {row["method"] for row in apis["single_point"]} >= {"CNDO/2", "INDO", "MNDO", "MNDO/d", "MINDO/3", "ZINDO/S"}
-    assert {row["method"] for row in apis["optimize"]} == {"CNDO/2", "INDO", "MNDO", "MNDO/d", "MINDO/3", "ZINDO/S"}
+    assert {row["method"] for row in apis["optimize"]} == {"CNDO/2", "INDO", "MNDO", "MNDO/d", "MINDO/3"}
     z = next(row for row in apis["excited_properties"] if row["method"] == "ZINDO/S")
     for alias in ["zindo/s", "zindos", "zindo", "indo/s", "indos"]:
         assert alias in z["accepted_strings"]
@@ -165,9 +165,9 @@ def test_api_method_strings_are_discoverable():
     assert z["reference_argument"] is True
     assert z["reference_strings"] == ["auto", "rhf", "uhf"]
     assert z["fixed_reference"] is None
-    assert z["state_type_strings"] == ["singlet", "triplet", "both", "unrestricted"]
+    assert z["state_type_strings"] == ["singlet", "triplet", "both"]
     uv = next(row for row in apis["uv_vis_spectrum"] if row["method"] == "ZINDO/S")
-    assert uv["state_type_strings"] == ["singlet", "unrestricted"]
+    assert uv["state_type_strings"] == []
     cndo = next(row for row in apis["single_point"] if row["method"] == "CNDO/2")
     indo = next(row for row in apis["single_point"] if row["method"] == "INDO")
     assert cndo["accepted_strings"] == ["cndo2", "cndo/2", "cndo"]
@@ -183,7 +183,7 @@ def test_api_method_strings_are_discoverable():
     assert mndo["uhf"] is True
 
 
-@pytest.mark.parametrize("method", ["cndo2", "indo", "mndo", "mndod", "mindo3", "zindo/s"])
+@pytest.mark.parametrize("method", ["cndo2", "indo", "mndo", "mndod", "mindo3"])
 def test_optimize_runs_for_every_native_method(method):
     numbers = [8, 1, 1]
     positions = [[0.0, 0.0, 0.0], [1.05, 0.0, 0.0], [-0.30, 1.02, 0.0]]

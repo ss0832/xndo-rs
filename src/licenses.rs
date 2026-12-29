@@ -3,7 +3,8 @@
 //! The licence and attribution documents, embedded in the library.
 //!
 //! Every obligation xndo-rs carries is discharged by a file in the source tree,
-//! and every one of those files is embedded here with `include_str!`. That is
+//! and every one of those files -- including the upstream notices under
+//! `third_party/` -- is embedded here with `include_str!`. That is
 //! deliberate: a binary handed to someone without the source tree still carries
 //! its own notices, and `tests/attribution.rs` can assert that the embedded set
 //! and the tree agree rather than trusting that a packaging list was kept up to
@@ -40,6 +41,8 @@ macro_rules! license_texts {
         pub const LICENSE_TEXTS: &[(&str, &str)] = &[
             $(($id, include_str!(concat!("../LICENSES/", $file))),)*
         ];
+        /// Source-tree path of each entry of [`LICENSE_TEXTS`], in order.
+        const LICENSE_TEXT_PATHS: &[&str] = &[$(concat!("LICENSES/", $file),)*];
     };
 }
 
@@ -80,22 +83,60 @@ pub fn third_party_licenses() -> Vec<LicenseDocument> {
             text: THIRD_PARTY_LICENSES_RUST,
         },
     ];
-    for (id, text) in LICENSE_TEXTS {
+    for ((id, text), path) in LICENSE_TEXTS.iter().zip(LICENSE_TEXT_PATHS) {
         out.push(LicenseDocument {
-            path: "LICENSES/",
+            path,
             role: id,
             text,
         });
     }
+    out.extend(UPSTREAM_DOCUMENTS.iter().copied());
     out
 }
+
+/// The upstream documents `NOTICE` points to, so a binary without the source
+/// tree can still show them.
+const UPSTREAM_DOCUMENTS: &[LicenseDocument] = &[
+    LicenseDocument {
+        path: "third_party/mopac/LICENSE",
+        role: "OpenMOPAC licence (Apache-2.0), for the MNDO, MNDO/d and ZINDO/S data and ports",
+        text: include_str!("../third_party/mopac/LICENSE"),
+    },
+    LicenseDocument {
+        path: "third_party/mopac/AUTHORS.rst",
+        role: "OpenMOPAC authors",
+        text: include_str!("../third_party/mopac/AUTHORS.rst"),
+    },
+    LicenseDocument {
+        path: "third_party/mopac/CITATION.cff",
+        role: "OpenMOPAC citation record",
+        text: include_str!("../third_party/mopac/CITATION.cff"),
+    },
+    LicenseDocument {
+        path: "third_party/mopac/PROVENANCE.md",
+        role: "which OpenMOPAC release and files were used",
+        text: include_str!("../third_party/mopac/PROVENANCE.md"),
+    },
+    LicenseDocument {
+        path: "third_party/molds/NOTICE",
+        role: "MolDS notice (GPL-3.0-or-later), for the CNDO/2 and INDO data and ports",
+        text: include_str!("../third_party/molds/NOTICE"),
+    },
+    LicenseDocument {
+        path: "third_party/mopac7/NOTICE",
+        role: "MOPAC7 public-domain notice, for the MINDO/3 data",
+        text: include_str!("../third_party/mopac7/NOTICE"),
+    },
+];
 
 /// Print the attribution documents.
 ///
 /// With `filter`, prints only documents whose path or role contains it, so
 /// `--licenses MPL` answers a question about one obligation without printing a
 /// third of a megabyte.
-pub fn print_licenses(filter: Option<&str>) {
+/// Prints the matching attribution documents and returns how many matched
+/// (zero when a filter matches nothing; the list of documents is printed then).
+pub fn print_licenses(filter: Option<&str>) -> usize {
     let documents = third_party_licenses();
     let matched: Vec<_> = documents
         .iter()
@@ -115,7 +156,7 @@ pub fn print_licenses(filter: Option<&str>) {
         for d in &documents {
             println!("  {:<32} {}", d.path, d.role);
         }
-        return;
+        return 0;
     }
     for (index, d) in matched.iter().enumerate() {
         if index > 0 {
@@ -127,6 +168,7 @@ pub fn print_licenses(filter: Option<&str>) {
         println!();
         println!("{}", d.text.trim_end());
     }
+    matched.len()
 }
 
 /// A one-line-per-document summary, for callers that want the list rather than

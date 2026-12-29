@@ -628,21 +628,27 @@ fn an_excitation_energy_does_not_depend_on_where_the_molecule_is() {
 /// window for its large ones would be comparing two different methods and
 /// reporting the difference as chemistry. The window is fixed across the whole
 /// set for that reason; this measures what fixing it costs.
+/// Roots in an `occupied x virtual` window, widened one orbital at a time
+/// on a side whose edge would split a degenerate set (which the engine
+/// refuses, since such a window depends on the molecule's orientation).
 fn windowed_roots(xyz: &str, occupied: usize, virtual_: usize) -> Vec<f64> {
     let mol = Molecule::from_xyz_str(xyz, 0.0).expect("geometry");
-    let options = ZindoOptions {
-        reference: Reference::Rhf,
-        n_states: 3,
-        active_occupied: Some(occupied),
-        active_virtual: Some(virtual_),
-        ..ZindoOptions::default()
-    };
-    zindo_s_cis_spin(&mol, params(), &options, CisSpin::Singlet)
-        .expect("CIS")
-        .states
-        .iter()
-        .map(|s| s.energy_ev)
-        .collect()
+    let (mut occupied, mut virtual_) = (occupied, virtual_);
+    loop {
+        let options = ZindoOptions {
+            reference: Reference::Rhf,
+            n_states: 3,
+            active_occupied: Some(occupied),
+            active_virtual: Some(virtual_),
+            ..ZindoOptions::default()
+        };
+        match zindo_s_cis_spin(&mol, params(), &options, CisSpin::Singlet) {
+            Ok(spectrum) => return spectrum.states.iter().map(|s| s.energy_ev).collect(),
+            Err(e) if e.to_string().contains("active_occupied") => occupied += 1,
+            Err(e) if e.to_string().contains("active_virtual") => virtual_ += 1,
+            Err(e) => panic!("CIS: {e}"),
+        }
+    }
 }
 
 #[test]

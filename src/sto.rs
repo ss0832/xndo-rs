@@ -690,12 +690,12 @@ const P_COEFF6: [[f64; 6]; NF] = [
         7.223633674e-2,
     ],
     [
-        3.775056e-03,
-        -5.585965e-02,
-        -3.192946e-01,
-        -2.764780e-02,
-        9.049199e-01,
-        3.406258e-01,
+        1.374817488e-3,
+        -8.666390043e-2,
+        -3.130627309e-1,
+        7.812787397e-1,
+        4.389247988e-1,
+        2.487178756e-2,
     ],
     [
         2.695439582e-3,
@@ -722,12 +722,12 @@ const P_COEFF6: [[f64; 6]; NF] = [
         7.411456232e-2,
     ],
     [
-        -7.052075e-03,
-        -5.259505e-02,
-        -3.773450e-02,
-        3.874773e-01,
-        5.791672e-01,
-        1.221817e-01,
+        -1.665913575e-3,
+        -1.657464971e-2,
+        -5.958513378e-2,
+        4.053115554e-1,
+        5.433958189e-1,
+        1.204970491e-1,
     ],
     [
         1.163246387e-4,
@@ -915,6 +915,14 @@ pub fn slater_to_gauss(
 /// The offsets are not a formula: the table stores only the shells that exist,
 /// so s runs 1s..5s, p starts after them at 2p, d after those at 3d, and so on.
 fn sto_type_index(n: u8, l: usize) -> Result<usize> {
+    sto_row(n, l).ok_or_else(|| {
+        XndoError::InvalidInput(format!("no Stewart STO table entry for n={n}, l={l}"))
+    })
+}
+
+/// The index arithmetic of [`sto_type_index`], kept apart from the error so
+/// that it can be proved (see `proofs` below).
+fn sto_row(n: u8, l: usize) -> Option<usize> {
     let ityp_1based = match l {
         0 => n as usize,
         1 => 4 + n as usize,
@@ -923,10 +931,74 @@ fn sto_type_index(n: u8, l: usize) -> Result<usize> {
         4 => 10 + n as usize,
         _ => 0,
     };
-    if !(1..=NF).contains(&ityp_1based) {
-        return Err(XndoError::InvalidInput(format!(
-            "no Stewart STO table entry for n={n}, l={l}"
-        )));
+    (1..=NF).contains(&ityp_1based).then(|| ityp_1based - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Angular momentum of each table row (1s 2s 3s 4s 5s 2p 3p 4p 5p 3d 4d
+    /// 5d 4f 5f 5g).
+    const ROW_L: [usize; NF] = [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4];
+
+    /// `c^T S c` for one contraction of normalized `r^l exp(-a r^2)`
+    /// primitives, whose overlaps are `(2 sqrt(a b) / (a + b))^(l + 3/2)`.
+    fn self_overlap(alpha: &[f64], coeff: &[f64], l: usize) -> f64 {
+        let mut total = 0.0;
+        for (a, ca) in alpha.iter().zip(coeff) {
+            for (b, cb) in alpha.iter().zip(coeff) {
+                total += ca * cb * (2.0 * (a * b).sqrt() / (a + b)).powf(l as f64 + 1.5);
+            }
+        }
+        total
     }
-    Ok(ityp_1based - 1)
+
+    /// Phase 4 (STO-6G 4s and 4p): every Stewart expansion is a normalized
+    /// fit to a normalized Slater function, so each contraction must have a
+    /// self-overlap of 1. The 4s and 4p rows of the six-term table held other
+    /// coefficients (self-overlaps 1.103 and 1.049), which put a different
+    /// function on every fourth-row atom in Molden files.
+    #[test]
+    fn every_contraction_is_normalized() {
+        fn check<const N: usize>(name: &str, alpha: &[[f64; N]; NF], coeff: &[[f64; N]; NF]) {
+            for row in 0..NF {
+                let s = self_overlap(&alpha[row], &coeff[row], ROW_L[row]);
+                assert!((s - 1.0).abs() < 1.0e-6, "{name} row {row}: {s}");
+            }
+        }
+        check("2", &P_ALPHA2, &P_COEFF2);
+        check("3", &P_ALPHA3, &P_COEFF3);
+        check("4", &P_ALPHA4, &P_COEFF4);
+        check("5", &P_ALPHA5, &P_COEFF5);
+        check("6", &P_ALPHA6, &P_COEFF6);
+        assert!((self_overlap(&P_ALPHA6S, &P_COEFF6S, 0) - 1.0).abs() < 1.0e-6);
+        assert!((self_overlap(&P_ALPHA6P, &P_COEFF6P, 1) - 1.0).abs() < 1.0e-6);
+    }
+}
+
+/// Bounded proof (`cargo kani`): the Stewart table row lookup never indexes
+/// out of the table for any shell.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every shell a real orbital can have (l < n <= 5, l <= 4) the row
+    /// is in the table and is the row of that very shell; for any other
+    /// input the row, if any, is still inside the table.
+    #[kani::proof]
+    fn table_row_is_the_shell_s_row() {
+        const ROW_N: [u8; NF] = [1, 2, 3, 4, 5, 2, 3, 4, 5, 3, 4, 5, 4, 5, 5];
+        const ROW_L: [usize; NF] = [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4];
+        let n: u8 = kani::any();
+        let l: usize = kani::any();
+        let row = sto_row(n, l);
+        if let Some(row) = row {
+            assert!(row < NF);
+        }
+        if n <= 5 && l <= 4 && l < n as usize {
+            let row = row.unwrap_or(NF);
+            assert!(row < NF && ROW_N[row] == n && ROW_L[row] == l);
+        }
+    }
 }

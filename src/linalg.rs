@@ -333,6 +333,67 @@ pub fn solve_linear_matrix(a: &Matrix, b: &Matrix) -> Result<Matrix> {
     Ok(result)
 }
 
+/// Minimum-norm least-squares solution of `a x = b` through the SVD, with
+/// singular values below `1e-10` of the largest dropped, for a system that is
+/// singular along a direction the right-hand side does not touch (the
+/// rotation of a degenerate pair, a zero mode of a CPHF system). Refused
+/// when the right-hand side does touch it, so that no inconsistent system
+/// returns a value.
+pub fn solve_least_squares_matrix(a: &Matrix, b: &Matrix) -> Result<Matrix> {
+    let n = a.rows;
+    if a.cols != n || b.rows != n {
+        return Err(XndoError::LinearAlgebra(
+            "solve_least_squares_matrix dimension mismatch".to_string(),
+        ));
+    }
+    if n == 0 {
+        return Ok(Matrix::zeros(0, b.cols));
+    }
+    let fa = faer::MatRef::from_row_major_slice(a.as_slice(), n, n);
+    let svd = fa.svd().map_err(|_| {
+        XndoError::LinearAlgebra("singular value decomposition did not converge".to_string())
+    })?;
+    let (u, sv, v) = (svd.U(), svd.S().column_vector(), svd.V());
+    let smax = (0..n).map(|k| sv[k]).fold(0.0_f64, f64::max);
+    let cutoff = 1.0e-10 * smax;
+    let mut x = Matrix::zeros(n, b.cols);
+    for k in 0..n {
+        if sv[k] <= cutoff {
+            continue;
+        }
+        for col in 0..b.cols {
+            let mut ub = 0.0;
+            for i in 0..n {
+                ub += u[(i, k)] * b[(i, col)];
+            }
+            let w = ub / sv[k];
+            for i in 0..n {
+                x[(i, col)] += v[(i, k)] * w;
+            }
+        }
+    }
+    // The dropped directions must carry none of the right-hand side.
+    let residual = a.matmul(&x);
+    let bmax = b
+        .as_slice()
+        .iter()
+        .fold(0.0_f64, |m, v| m.max(v.abs()))
+        .max(1.0);
+    let worst = residual
+        .as_slice()
+        .iter()
+        .zip(b.as_slice())
+        .fold(0.0_f64, |m, (r, v)| m.max((r - v).abs()));
+    if !worst.is_finite() || worst > 1.0e-6 * bmax {
+        return Err(XndoError::LinearAlgebra(
+            "singular or ill-conditioned matrix solve (the right-hand side lies partly along \
+             the singular direction)"
+                .to_string(),
+        ));
+    }
+    Ok(x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

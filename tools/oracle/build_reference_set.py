@@ -152,7 +152,7 @@ def zindo_molecules():
 
     The s/p branch covers H, Li, Be, B, C, N, O, F, Na, Mg, Al, Si, P, S, Cl, K,
     Zn, Br and I (`zindo_s_parameters.csv` rows with `norb` in {1, 4}); the 9-AO
-    transition-metal branch is rejected by the engine, so nothing here needs one.
+    transition-metal branch has its own sets, `zindo_tm_molecules`.
 
     ZINDO/S is a spectroscopic parameterisation with no atomic heat terms, so
     what MOPAC prints as a heat of formation is a transformed total energy (see
@@ -201,6 +201,87 @@ def zindo_cis_molecules():
     }
     rows = [row for row in mndo_molecules() if row[0] in keep]
     return [row for row in rows if row[2] == 1]
+
+
+def zindo_tm_molecules():
+    """ZINDO/S ground state, 9-AO transition-metal branch.
+
+    Every element of `zindo_s_parameters.csv` with `norb` 9: Ca, Sc-Cu, Y-Rh,
+    Ag and Au. Closed shells only -- MOPAC's INDO treats an open shell as ROHF,
+    which is not what this crate's UHF computes.
+
+    Two properties of OpenMOPAC's INDO/S shape the set:
+
+    * it omits the one-centre "irregular" integrals that would make the d shell
+      rotationally invariant (`ifroti = 0`, hard-wired in `reimers_C.F90`), so
+      a transition-metal molecule's orbitals depend on its orientation. Several
+      molecules are therefore given in a turned orientation as well, so the
+      agreement is shown off-axis too;
+    * its AUX dipole is MOPAC's generic NDDO dipole, which reads the INDO d
+      block in the NDDO AO order, so it is not compared (ORACLE_NOTES item 27).
+      The INDO dipole proper is checked through the CIS state dipoles.
+
+    Ions stay centred on their metal so that their centre of mass is the
+    coordinate origin: the state dipole of an ion depends on the origin, and
+    this crate takes the centre of mass where MOPAC's INDO CI takes the
+    origin of the coordinates.
+    """
+    oc = gb.OCTAHEDRON
+    m = []
+    a = m.append
+    a(("cao", 0, 1, gb.linear("Ca", ("O", 1.822)), "calcium: d->p configuration rule in uform"))
+    a(("caf2", 0, 1, gb.bent("Ca", "F", "F", 2.10, 2.10, 140.0), "calcium, bent"))
+    a(("scf3", 0, 1, gb.trigonal_planar("Sc", ["F"] * 3, [1.85] * 3), "d0 scandium"))
+    a(("ticl4", 0, 1, gb.tetrahedral("Ti", "Cl", 2.170), "d0 tetrahedral, the INDO/S classic"))
+    a(("ticl3+", 1, 1, gb.trigonal_planar("Ti", ["Cl"] * 3, [2.12] * 3), "d0 cation"))
+    a(("ticl4_turned", 0, 1, gb.rotated(gb.tetrahedral("Ti", "Cl", 2.170), 31.0, 57.0, 113.0),
+       "TiCl4 turned off-axis: no rotational invariance, so orientation matters"))
+    a(("vocl3", 0, 1, gb.rotated(gb.tetrahedral("V", "Cl", 2.142, [(0, "O", 1.570)]), 12.0, 71.0, 40.0),
+       "vanadyl, turned"))
+    a(("cro2cl2", 0, 1, gb.tetrahedral("Cr", "Cl", 2.126, [(0, "O", 1.581), (1, "O", 1.581)]),
+       "chromyl chloride, C2v"))
+    a(("mno4-", -1, 1, gb.tetrahedral("Mn", "O", 1.629), "permanganate, charge-transfer spectrum"))
+    a(("fe(co)5", 0, 1, gb.ligated("Fe", [
+        ((0, 0, 1), ("C", 1.807), ("O", 1.145)),
+        ((0, 0, -1), ("C", 1.807), ("O", 1.145)),
+        ((1, 0, 0), ("C", 1.827), ("O", 1.152)),
+        ((-0.5, 0.8660254037844386, 0), ("C", 1.827), ("O", 1.152)),
+        ((-0.5, -0.8660254037844386, 0), ("C", 1.827), ("O", 1.152)),
+    ]), "low-spin d8, trigonal bipyramid"))
+    a(("fe(cn)6_4-", -4, 1, gb.ligated("Fe", [(v, ("C", 1.92), ("N", 1.17)) for v in oc]),
+       "low-spin d6 octahedral anion"))
+    a(("co(co)3no", 0, 1, gb.rotated(gb.ligated("Co", [
+        ((1, 1, 1), ("N", 1.76), ("O", 1.17)),
+        ((1, -1, -1), ("C", 1.83), ("O", 1.14)),
+        ((-1, 1, -1), ("C", 1.83), ("O", 1.14)),
+        ((-1, -1, 1), ("C", 1.83), ("O", 1.14)),
+    ]), 50.0, 20.0, 75.0), "cobalt nitrosyl carbonyl, turned"))
+    a(("ni(co)4", 0, 1, gb.rotated(gb.ligated("Ni", [(v, ("C", 1.838), ("O", 1.141)) for v in gb.TETRAHEDRON]),
+                                    17.0, 39.0, 88.0), "d10 tetrahedral carbonyl, turned"))
+    a(("cuh", 0, 1, gb.rotated(gb.linear("Cu", ("H", 1.463)), 40.0, 63.0, 0.0), "copper hydride, turned"))
+    a(("cucl", 0, 1, gb.linear("Cu", ("Cl", 2.051)), "d10 copper(I)"))
+    a(("cu2cl2", 0, 1, [gb.atom("Cu", 1.20, 0, 0), gb.atom("Cu", -1.20, 0, 0),
+                        gb.atom("Cl", 0, 1.60, 0), gb.atom("Cl", 0, -1.60, 0)],
+       "two metal atoms"))
+    a(("ycl3", 0, 1, gb.trigonal_planar("Y", ["Cl"] * 3, [2.43] * 3), "second-row d0"))
+    a(("zrcl4", 0, 1, gb.rotated(gb.tetrahedral("Zr", "Cl", 2.32), 24.0, 47.0, 61.0), "zirconium, turned"))
+    a(("nbf5", 0, 1, gb.bipyramidal("Nb", "F", 1.86, "F", 1.90), "niobium, trigonal bipyramid"))
+    a(("mof6", 0, 1, gb.rotated(gb.octahedral("Mo", "F", 1.82), 15.0, 33.0, 51.0), "molybdenum, turned"))
+    a(("tco4-", -1, 1, gb.tetrahedral("Tc", "O", 1.72), "pertechnetate"))
+    a(("ruo4", 0, 1, gb.rotated(gb.tetrahedral("Ru", "O", 1.706), 64.0, 22.0, 9.0), "d0 ruthenium, turned"))
+    a(("rhcl4_3-", -3, 1, gb.ligated("Rh", [(v, ("Cl", 2.35), None) for v in oc[:4]]),
+       "square-planar d8 rhodium"))
+    a(("agcl", 0, 1, gb.linear("Ag", ("Cl", 2.281)), "silver"))
+    a(("auh", 0, 1, gb.rotated(gb.linear("Au", ("H", 1.524)), 33.0, 48.0, 0.0), "gold hydride, turned"))
+    a(("aucl", 0, 1, gb.linear("Au", ("Cl", 2.199)), "gold, single-zeta d"))
+    return m
+
+
+def zindo_tm_cis_molecules():
+    """ZINDO/S singlet CIS on the transition-metal set: d-d, ligand-to-metal and
+    metal-to-ligand charge transfer, and through the state dipoles the INDO
+    one-centre p-d dipole integrals."""
+    return zindo_tm_molecules()
 
 
 # MolDS ships parameters for a small element set, and the two theories do not
@@ -299,6 +380,8 @@ SETS = {
     "mndod": ("MNDOD", "mopac_mndod_reference.tsv", mndod_molecules),
     "zindo": ("INDO", "mopac_zindo_reference.tsv", zindo_molecules),
     "zindo_cis": ("INDO", "mopac_zindo_cis_reference.tsv", zindo_cis_molecules),
+    "zindo_tm": ("INDO", "mopac_zindo_tm_reference.tsv", zindo_tm_molecules),
+    "zindo_tm_cis": ("INDO", "mopac_zindo_tm_cis_reference.tsv", zindo_tm_cis_molecules),
     # MolDS is the program the CNDO/2 and INDO engines were ported from, so it
     # is the right oracle for them. These two sets are mined from the regression
     # outputs MolDS ships rather than from a local build; see `run_molds`.
@@ -648,7 +731,7 @@ def render(rows, method_keyword, oracle_version, generator_sha, columns=None, ke
            program="OpenMOPAC"):
     columns = columns or COLUMNS
     out = []
-    out.append("# PROVENANCE: values are what OpenMOPAC printed; geometries are what was sent to it.")
+    out.append("# PROVENANCE: values are what {} printed; geometries are what was sent to it.".format(program))
     out.append("# oracle_program\t{}".format(program))
     out.append("# oracle_version\t{}".format(oracle_version))
     out.append("# oracle_keywords\t{}".format(

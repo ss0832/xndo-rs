@@ -27,8 +27,11 @@ use crate::math::Vec3;
 use crate::orbitals::OrbitalEnergies;
 use crate::params::NddoParameters;
 use crate::repulsion::core_core_energy;
-pub use crate::scf_accel::ScfAccelerator;
-use crate::scf_accel::{lowest_solution, open_shell_starts, uniform_valence_density, Accelerator};
+use crate::scf_accel::{
+    open_shell_accelerators, open_shell_starts, stable_lowest_solution, uhf_instability_escape,
+    Accelerator, OpenShellStart,
+};
+pub use crate::scf_accel::{OpenShellSearch, ScfAccelerator};
 use crate::system::Molecule;
 
 /// Choice of SCF reference (restricted vs unrestricted), independent of the
@@ -53,6 +56,9 @@ pub struct NddoOptions {
     /// Legacy flag: `false` forces [`ScfAccelerator::None`] regardless of `accelerator`.
     pub use_diis: bool,
     pub accelerator: ScfAccelerator,
+    /// How widely an open-shell SCF searches for the lowest solution;
+    /// `Standard` (the default) or `Extended`. See [`OpenShellSearch`].
+    pub open_shell_search: OpenShellSearch,
     /// Commutator-error norm below which the ADIIS/CDIIS hybrid switches to CDIIS.
     pub adiis_switch: f64,
     /// Restricted/unrestricted reference. `Auto` (default) uses RHF for closed
@@ -79,10 +85,13 @@ pub struct NddoOptions {
     pub d_penalty_start: f64,
     /// Number of iterations over which `d_penalty_start` anneals to zero.
     pub d_penalty_iters: usize,
-    /// Optional CPHF/Hessian interaction cutoff radius `r_off` (Bohr). When set,
-    /// the coupled-perturbed response damps atom-pair contributions smoothly to
-    /// zero between `r_off / 2` and `r_off` (a C2 quintic switch), so distant
-    /// pairs whose response is negligible are skipped. `None` (the default)
+    /// Optional CPHF/Hessian interaction cutoff radius `r_off` (Bohr), for the
+    /// closed-shell MNDO and MNDO/d Hessian. When set, the coupled-perturbed
+    /// response damps atom-pair contributions smoothly to zero between
+    /// `max(r_off - 2, 0)` and `r_off` Bohr (a C2 quintic switch), so distant
+    /// pairs whose response is negligible are skipped. It must be finite and
+    /// positive; an open-shell Hessian and the other methods' Hessians are
+    /// always exact and refuse it. `None` (the default)
     /// computes the exact response and is **bit-identical** to the uncut result.
     pub hessian_cutoff: Option<f64>,
     /// Soft memory budget (MiB) for Hessian workspaces. It bounds concurrent
@@ -93,8 +102,9 @@ pub struct NddoOptions {
     /// Soft memory budget (MiB) for the resident `O(N2)` two-electron pair
     /// cache built by [`crate::hamiltonian::build_core_limited`]. Exceeding it
     /// raises [`XndoError::ResourceLimit`] before the allocation is attempted,
-    /// instead of letting the allocator abort the process. `0` disables the
-    /// check. Overridden per-process by `XNDO_MAX_PAIR_CACHE_MB`.
+    /// instead of letting the allocator abort the process. `0` (the default)
+    /// uses the process default: `XNDO_MAX_PAIR_CACHE_MB` when that variable
+    /// is set, else 4 GiB. A nonzero value here takes precedence over both.
     pub integral_memory_mb: usize,
     /// Soft memory budget (MiB) for the SCF convergence-accelerator history.
     /// Each retained iterate costs `O(nao2)`; the effective DIIS depth is
@@ -109,11 +119,12 @@ impl Default for NddoOptions {
         Self {
             charge: 0.0,
             multiplicity: 1,
-            max_scf: 200,
+            max_scf: 300,
             e_tol: 1.0e-8,
             p_tol: 1.0e-7,
             use_diis: true,
             accelerator: ScfAccelerator::AdiisCdiis,
+            open_shell_search: OpenShellSearch::Standard,
             adiis_switch: 0.1,
             reference: Reference::Auto,
             level_shift_ev: 0.0,
@@ -239,6 +250,9 @@ struct ScfState {
     electronic_ev: f64,
     converged: bool,
     iterations: usize,
+    /// Density change of the last iteration, reported when the SCF stops
+    /// without converging.
+    last_error: f64,
     unrestricted: bool,
 }
 
@@ -260,19 +274,8 @@ pub fn run_nddo_with_parameters(
     options: &NddoOptions,
 ) -> Result<NddoResult> {
     enable_faer_parallelism();
-    let charge =
-        reconcile_scalar_metadata("charge", molecule.charge, options.charge, 0.0, 1.0e-12)?;
-    let multiplicity = reconcile_usize_metadata(
-        "multiplicity",
-        molecule.multiplicity,
-        options.multiplicity,
-        1,
-    )?;
-    if multiplicity < 1 {
-        return Err(XndoError::InvalidInput(
-            "multiplicity must be >= 1".to_string(),
-        ));
-    }
+    let (charge, multiplicity) =
+        crate::system::resolve_charge_multiplicity(molecule, options.charge, options.multiplicity)?;
     let timing = std::env::var("XNDO_TIMING").is_ok();
     let t_all = std::time::Instant::now();
     let basis = Basis::build(molecule, params)?;
@@ -291,7 +294,8 @@ pub fn run_nddo_with_parameters(
     }
     n_elec -= charge;
     let n_elec_int = n_elec.round() as i64;
-    if (n_elec - n_elec_int as f64).abs() > 1.0e-6 || n_elec_int < 0 {
+    let off = (n_elec - n_elec_int as f64).abs();
+    if off.is_nan() || off > 1.0e-6 || n_elec_int < 0 {
         return Err(XndoError::InvalidInput(format!(
             "invalid electron count {n_elec}"
         )));
@@ -305,6 +309,13 @@ pub fn run_nddo_with_parameters(
     }
     let n_alpha = ((n_elec_int + n_unpaired) / 2) as usize;
     let n_beta = ((n_elec_int - n_unpaired) / 2) as usize;
+    if n_alpha > basis.nao {
+        return Err(XndoError::InvalidInput(format!(
+            "{n_elec_int} electrons with multiplicity {multiplicity} need {n_alpha} alpha orbitals, \
+             and the valence basis has only {}",
+            basis.nao
+        )));
+    }
 
     // Restricted vs unrestricted: honour an explicit request, else pick by shell.
     let use_uhf = match options.reference {
@@ -341,17 +352,129 @@ pub fn run_nddo_with_parameters(
             // guess can order wrongly in a way converging harder never undoes.
             // See `scf_accel::open_shell_starts`.
             let sad = sad_density(molecule, &basis, params)?;
-            let uniform =
-                uniform_valence_density(basis.nao, &valence_shells(molecule, &basis, params)?);
-            lowest_solution(
-                open_shell_starts(&sad, &uniform, n_alpha, n_beta),
-                |start| {
+            let shells = valence_shells(molecule, &basis, params)?;
+            // Plain iteration only, when asked for or forced by helium (see
+            // `rhf_loop`); otherwise the caller's accelerator and CDIIS.
+            let accelerators = if !opts.use_diis || molecule.atoms.iter().any(|a| a.z == 2) {
+                vec![ScfAccelerator::None]
+            } else {
+                open_shell_accelerators(opts.accelerator, opts.open_shell_search)
+            };
+            // Tolerances tighter than the defaults (a Hessian asks for 1e-12)
+            // make every start crawl for hundreds of iterations near a saddle
+            // before the stability test can see it. Search at the default
+            // tolerances, then polish the chosen solution to the requested ones.
+            let defaults = NddoOptions::default();
+            let polish = opts.e_tol < defaults.e_tol || opts.p_tol < defaults.p_tol;
+            let mut search = opts.clone();
+            search.e_tol = opts.e_tol.max(defaults.e_tol);
+            search.p_tol = opts.p_tol.max(defaults.p_tol);
+            let found = stable_lowest_solution(
+                open_shell_starts(
+                    &sad,
+                    &shells,
+                    n_alpha,
+                    n_beta,
+                    &accelerators,
+                    opts.open_shell_search,
+                ),
+                |(pa, pb, mode): OpenShellStart| {
+                    let mut run = search.clone();
+                    run.accelerator = mode;
                     uhf_loop(
-                        molecule, &basis, params, &core, n_alpha, n_beta, &opts, start,
+                        molecule,
+                        &basis,
+                        params,
+                        &core,
+                        n_alpha,
+                        n_beta,
+                        &run,
+                        (pa, pb),
                     )
                 },
                 |state| state.electronic_ev,
+                |state| state.converged,
+                |state| match state.spin_density.as_ref() {
+                    Some(s) => {
+                        let mut pa = state.density.clone();
+                        let mut pb = state.density.clone();
+                        for ((a, b), s) in pa
+                            .as_mut_slice()
+                            .iter_mut()
+                            .zip(pb.as_mut_slice().iter_mut())
+                            .zip(s.as_slice())
+                        {
+                            *a = 0.5 * (*a + s);
+                            *b = 0.5 * (*b - s);
+                        }
+                        let fock = |pa: &Matrix, pb: &Matrix| -> Result<(Matrix, Matrix, f64)> {
+                            let mut pt = pa.clone();
+                            for (t, b) in pt.as_mut_slice().iter_mut().zip(pb.as_slice()) {
+                                *t += *b;
+                            }
+                            let fa = build_fock_spin(molecule, &basis, params, &core, &pt, pa)?;
+                            let fb = build_fock_spin(molecule, &basis, params, &core, &pt, pb)?;
+                            let e = 0.5
+                                * (pt.frobenius_dot(&core.h_core)
+                                    + pa.frobenius_dot(&fa)
+                                    + pb.frobenius_dot(&fb));
+                            Ok((fa, fb, e))
+                        };
+                        Ok(uhf_instability_escape(&pa, &pb, n_alpha, n_beta, &fock)?
+                            .map(|(pa, pb)| (pa, pb, search.accelerator)))
+                    }
+                    None => Ok(None),
+                },
+                opts.open_shell_search == OpenShellSearch::Extended,
+            )?;
+            if !polish || !found.converged {
+                return Ok(found);
+            }
+            let spin = found
+                .spin_density
+                .as_ref()
+                .expect("UHF state carries a spin density");
+            let mut pa = found.density.clone();
+            let mut pb = found.density.clone();
+            for ((a, b), s) in pa
+                .as_mut_slice()
+                .iter_mut()
+                .zip(pb.as_mut_slice().iter_mut())
+                .zip(spin.as_slice())
+            {
+                *a = 0.5 * (*a + s);
+                *b = 0.5 * (*b - s);
+            }
+            uhf_loop(
+                molecule,
+                &basis,
+                params,
+                &core,
+                n_alpha,
+                n_beta,
+                &opts,
+                (pa, pb),
             )
+        } else if opts.use_diis && opts.accelerator == ScfAccelerator::AdiisCdiis {
+            // A-DIIS and CDIIS can settle in different closed-shell SCF minima
+            // from the same guess. On the noble-gas hydride ions (NeH+ ... XeH+)
+            // the default A-DIIS path stopped 0.2-10 kcal/mol above the solution
+            // OpenMOPAC reports, which plain CDIIS finds. Run both and keep the
+            // lower converged one; a tie keeps the A-DIIS result, so systems
+            // where they agree give exactly what they gave before.
+            let adiis = rhf_loop(molecule, &basis, params, &core, n_alpha, &opts)?;
+            let mut alt = opts.clone();
+            alt.accelerator = ScfAccelerator::Cdiis;
+            match rhf_loop(molecule, &basis, params, &core, n_alpha, &alt) {
+                Ok(cdiis)
+                    if cdiis.converged
+                        && (!adiis.converged
+                            || cdiis.electronic_ev < adiis.electronic_ev - 1.0e-6) =>
+                {
+                    Ok(cdiis)
+                }
+                _ => Ok(adiis),
+            }
         } else {
             rhf_loop(molecule, &basis, params, &core, n_alpha, &opts)
         }
@@ -363,8 +486,35 @@ pub fn run_nddo_with_parameters(
     // tracks the physical basin down to the true (penalty-free) fixed point.
     // Level shift + damping alone cannot escape it (the collapse fills the low
     // metal-d orbitals, which a virtual-space shift leaves untouched).
-    let state = if options.level_shift_ev != 0.0 || options.damping != 0.0 {
-        run_scf(options.level_shift_ev, options.damping, 0.0, 0)?
+    crate::scf_accel::validate_scf_settings(&crate::scf_accel::ScfSettings {
+        e_tol_ev: options.e_tol,
+        p_tol: options.p_tol,
+        max_scf: options.max_scf,
+        adiis_switch: options.adiis_switch,
+        level_shift_ev: options.level_shift_ev,
+        damping: options.damping,
+        penalty_start_ev: options.d_penalty_start,
+        penalty_iters: options.d_penalty_iters,
+    })?;
+    if options.d_penalty_start > 0.0 && penalised_d_aos(&basis, params, options).is_empty() {
+        return Err(XndoError::InvalidInput(
+            "d_penalty_start acts on transition-metal d orbitals, and this molecule has none"
+                .into(),
+        ));
+    }
+    // Anything the caller set is used as given; the automatic open-shell
+    // transition-metal recipe below applies only when nothing was set.
+    let caller_set = options.level_shift_ev != 0.0
+        || options.damping != 0.0
+        || options.d_penalty_start != 0.0
+        || options.d_penalty_iters != 0;
+    let state = if caller_set {
+        run_scf(
+            options.level_shift_ev,
+            options.damping,
+            options.d_penalty_start,
+            options.d_penalty_iters,
+        )?
     } else if has_open_d {
         // Anneal a 60 eV metal-d penalty over 60 iterations, with mild damping.
         // Recovers the physical basin for several open-shell TM halides; for the
@@ -398,7 +548,7 @@ pub fn run_nddo_with_parameters(
     if !state.converged {
         return Err(XndoError::ScfNotConverged {
             iterations: state.iterations,
-            error: f64::NAN,
+            error: state.last_error,
         });
     }
 
@@ -445,6 +595,8 @@ pub fn run_nddo_with_parameters(
             }
         }
     }
+    let net_charge: f64 = charges.iter().sum();
+    let dip = crate::system::dipole_about_center_of_mass(molecule, net_charge, dip);
     let dipole_debye = dip * params.constants.debye_per_e_bohr();
     let dipole_magnitude = dipole_debye.norm();
 
@@ -552,47 +704,6 @@ fn density_from_coeff(c: &Matrix, n_occ: usize, weight: f64) -> Matrix {
     c.leading_columns_gram(n_occ, weight)
 }
 
-fn reconcile_scalar_metadata(
-    name: &str,
-    molecule_value: f64,
-    option_value: f64,
-    default: f64,
-    tolerance: f64,
-) -> Result<f64> {
-    let molecule_set = (molecule_value - default).abs() > tolerance;
-    let option_set = (option_value - default).abs() > tolerance;
-    if molecule_set && option_set && (molecule_value - option_value).abs() > tolerance {
-        return Err(XndoError::InvalidInput(format!(
-            "conflicting {name}: molecule={molecule_value}, options={option_value}"
-        )));
-    }
-    Ok(if option_set {
-        option_value
-    } else {
-        molecule_value
-    })
-}
-
-fn reconcile_usize_metadata(
-    name: &str,
-    molecule_value: usize,
-    option_value: usize,
-    default: usize,
-) -> Result<usize> {
-    let molecule_set = molecule_value != default;
-    let option_set = option_value != default;
-    if molecule_set && option_set && molecule_value != option_value {
-        return Err(XndoError::InvalidInput(format!(
-            "conflicting {name}: molecule={molecule_value}, options={option_value}"
-        )));
-    }
-    Ok(if option_set {
-        option_value
-    } else {
-        molecule_value
-    })
-}
-
 fn rms_diff(a: &Matrix, b: &Matrix) -> f64 {
     a.rms_difference(b)
 }
@@ -606,6 +717,7 @@ fn rhf_loop(
     options: &NddoOptions,
 ) -> Result<ScfState> {
     let nao = basis.nao;
+    let d_pen_aos = penalised_d_aos(basis, params, options);
     let mut density = sad_density(molecule, basis, params)?; // SAD initial guess
     let mut e_old = 0.0;
     let mut mo_energies = vec![0.0; nao];
@@ -626,6 +738,7 @@ fn rhf_loop(
     let (mut t_fock, mut t_eigen, mut t_accel, mut t_density) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut accel = Accelerator::new(nao, accel, options.adiis_switch, options.scf_memory_mb);
 
+    let mut last_error = f64::INFINITY;
     for iter in 0..options.max_scf {
         iterations = iter + 1;
         let t0 = std::time::Instant::now();
@@ -641,13 +754,43 @@ fn rhf_loop(
         if timing {
             t_accel += t_a.elapsed().as_secs_f64();
         }
-        let (eps, c) = symmetric_eigen(&f_use)?;
+        // Level shift (path only; the converged fixed point is unchanged). The
+        // shift is built from the per-spin density, which for RHF is P/2.
+        let mut f_diag = if options.level_shift_ev != 0.0 {
+            let mut half = density.clone();
+            for t in half.as_mut_slice() {
+                *t *= 0.5;
+            }
+            level_shift(&f_use, &half, options.level_shift_ev)
+        } else {
+            f_use
+        };
+        // The transition-metal d penalty, annealed to zero (path only).
+        let pen = if d_pen_aos.is_empty() {
+            0.0
+        } else {
+            d_penalty_at(options, iter)
+        };
+        if pen > 0.0 {
+            for &k in &d_pen_aos {
+                f_diag[(k, k)] += pen;
+            }
+        }
+        let (eps, c) = symmetric_eigen(&f_diag)?;
         if timing {
             t_eigen += t1.elapsed().as_secs_f64();
         }
         let t2 = std::time::Instant::now();
-        let p_new = density_from_coeff(&c, n_occ, 2.0);
+        let mut p_new = density_from_coeff(&c, n_occ, 2.0);
         let dp = rms_diff(&p_new, &density);
+        last_error = dp;
+        // Density damping (path only): blend with the previous density.
+        let lambda = options.damping;
+        if lambda > 0.0 {
+            for (n, o) in p_new.as_mut_slice().iter_mut().zip(density.as_slice()) {
+                *n = (1.0 - lambda) * *n + lambda * *o;
+            }
+        }
         if timing {
             t_density += t2.elapsed().as_secs_f64();
         }
@@ -662,7 +805,7 @@ fn rhf_loop(
         // a materially different density, which falsely accepted an excited
         // UHF fixed point.  Density self-consistency is the authoritative
         // condition here; the next iteration evaluates its commutator.
-        if iter > 0 && de < options.e_tol && dp < options.p_tol {
+        if iter > 0 && pen <= 0.0 && de < options.e_tol && dp < options.p_tol {
             converged = true;
             break;
         }
@@ -676,6 +819,13 @@ fn rhf_loop(
     let f_final = build_fock(molecule, basis, params, core, &density)?;
     let electronic_ev =
         0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f_final));
+    if options.level_shift_ev != 0.0 || !d_pen_aos.is_empty() {
+        // The loop diagonalised a shifted or penalised Fock matrix; report the
+        // eigenpairs of the true one.
+        let (eps, c) = symmetric_eigen(&f_final)?;
+        mo_energies = eps;
+        mo_coeff = c;
+    }
 
     Ok(ScfState {
         density,
@@ -689,8 +839,33 @@ fn rhf_loop(
         electronic_ev,
         converged,
         iterations,
+        last_error,
         unrestricted: false,
     })
+}
+
+/// The transition-metal d AOs the optional d penalty raises (the d shells of
+/// MNDO/d's main-group elements are left alone).
+fn penalised_d_aos(basis: &Basis, params: &NddoParameters, options: &NddoOptions) -> Vec<usize> {
+    if options.d_penalty_start > 0.0 {
+        basis
+            .aos
+            .iter()
+            .enumerate()
+            .filter(|(_, ao)| {
+                ao.orb >= 4 && params.element(ao.z).map(|e| !e.main_group).unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The d penalty at (zero-based) iteration `iter`, annealed linearly to zero.
+fn d_penalty_at(options: &NddoOptions, iter: usize) -> f64 {
+    let frac = 1.0 - (iter as f64) / (options.d_penalty_iters.max(1) as f64);
+    options.d_penalty_start * frac.max(0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,19 +881,7 @@ fn uhf_loop(
 ) -> Result<ScfState> {
     let nao = basis.nao;
     // Transition-metal d AOs to penalize during annealing (open-shell d collapse fix).
-    let d_pen_aos: Vec<usize> = if options.d_penalty_start > 0.0 {
-        basis
-            .aos
-            .iter()
-            .enumerate()
-            .filter(|(_, ao)| {
-                ao.orb >= 4 && params.element(ao.z).map(|e| !e.main_group).unwrap_or(false)
-            })
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let d_pen_aos = penalised_d_aos(basis, params, options);
     // The starting densities come from the caller, which runs this loop once per
     // candidate start and keeps the lowest solution. The spin split itself puts
     // the excess spin where each AO has room for it rather than in proportion to
@@ -750,6 +913,7 @@ fn uhf_loop(
     // functional is correct on the stack with no change.
     let mut accel =
         Accelerator::new_uhf(nao, accel_mode, options.adiis_switch, options.scf_memory_mb);
+    let mut last_error = f64::INFINITY;
 
     for iter in 0..options.max_scf {
         iterations = iter + 1;
@@ -771,8 +935,7 @@ fn uhf_loop(
         // Transition-metal d-block penalty, linearly annealed to zero (path
         // only; vanishes before convergence so the fixed point is the true one).
         if !d_pen_aos.is_empty() {
-            let frac = 1.0 - (iter as f64) / (options.d_penalty_iters.max(1) as f64);
-            let pen = options.d_penalty_start * frac.max(0.0);
+            let pen = d_penalty_at(options, iter);
             if pen > 0.0 {
                 for &k in &d_pen_aos {
                     fa_diag[(k, k)] += pen;
@@ -786,6 +949,7 @@ fn uhf_loop(
         let mut pb_new = density_from_coeff(&cb, n_beta, 1.0);
 
         let dp = rms_diff(&pa_new, &pa) + rms_diff(&pb_new, &pb);
+        last_error = dp;
         // Density damping (path only): blend with the previous density.
         let lambda = options.damping;
         if lambda > 0.0 {
@@ -807,7 +971,7 @@ fn uhf_loop(
         // See the RHF loop: `err_norm` is evaluated before DIIS extrapolation,
         // so it must not by itself accept the newly generated density. Never
         // accept convergence while the d-block penalty is still active.
-        let penalty_active = !d_pen_aos.is_empty() && iter < options.d_penalty_iters;
+        let penalty_active = !d_pen_aos.is_empty() && d_penalty_at(options, iter) > 0.0;
         if iter > 0 && !penalty_active && de < options.e_tol && dp < options.p_tol {
             converged = true;
             break;
@@ -827,6 +991,16 @@ fn uhf_loop(
     let fb = build_fock_spin(molecule, basis, params, core, &density, &pb)?;
     let electronic_ev =
         0.5 * (density.frobenius_dot(&core.h_core) + pa.frobenius_dot(&fa) + pb.frobenius_dot(&fb));
+    if options.level_shift_ev != 0.0 || options.d_penalty_start > 0.0 {
+        // The loop diagonalised shifted or penalised Fock matrices; report the
+        // eigenpairs of the true ones.
+        let (ea, ca) = symmetric_eigen(&fa)?;
+        let (eb, cb) = symmetric_eigen(&fb)?;
+        eps_a = ea;
+        c_a = ca;
+        eps_b = eb;
+        c_b = cb;
+    }
 
     Ok(ScfState {
         density,
@@ -843,6 +1017,7 @@ fn uhf_loop(
         electronic_ev,
         converged,
         iterations,
+        last_error,
         unrestricted: true,
     })
 }

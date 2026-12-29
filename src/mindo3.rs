@@ -36,8 +36,9 @@ use crate::math::Vec3;
 use crate::orbitals::OrbitalEnergies;
 use crate::scf::Reference;
 use crate::scf_accel::{
-    lowest_solution, open_shell_starts, sad_density_sp, uniform_valence_density, Accelerator,
-    ScfAccelerator,
+    open_shell_accelerators, open_shell_starts, sad_density_sp, self_consistent,
+    stable_lowest_solution, uhf_instability_escape, Accelerator, OpenShellSearch, OpenShellStart,
+    PathControls, ScfAccelerator, ScfSettings,
 };
 use crate::system::Molecule;
 use crate::zdo_gradient::{
@@ -402,10 +403,20 @@ pub struct Mindo3Options {
     pub max_scf: usize,
     pub e_tol_ev: f64,
     pub p_tol: f64,
+    /// Density damping, `P_next = (1 - damping) P_new + damping P_old`, in
+    /// `[0, 1)`. It applies with or without an accelerator. Zero means none,
+    /// except with `ScfAccelerator::None`, where the plain iteration takes 0.20.
     pub damping: f64,
+    /// Virtual-space level shift in eV, `F + shift (I - P/n)`, RHF and UHF. It
+    /// changes only the path: the converged solution and the orbital energies
+    /// reported are those of the unshifted Fock matrix.
+    pub level_shift_ev: f64,
     /// SCF convergence accelerator. Defaults to A-DIIS then CDIIS, matching the
-    /// NDDO driver; `damping` applies only when this is `ScfAccelerator::None`.
+    /// NDDO driver.
     pub accelerator: ScfAccelerator,
+    /// How widely an open-shell SCF searches for the lowest solution;
+    /// `Standard` (the default) or `Extended`. See [`OpenShellSearch`].
+    pub open_shell_search: OpenShellSearch,
     /// Commutator norm below which A-DIIS hands over to CDIIS.
     pub adiis_switch: f64,
     /// Memory budget for the accelerator history, in MiB.
@@ -417,11 +428,13 @@ impl Default for Mindo3Options {
             charge: 0.0,
             multiplicity: 1,
             reference: Reference::Auto,
-            max_scf: 250,
+            max_scf: 300,
             e_tol_ev: 1.0e-8,
             p_tol: 1.0e-7,
-            damping: 0.20,
+            damping: 0.0,
+            level_shift_ev: 0.0,
             accelerator: ScfAccelerator::AdiisCdiis,
+            open_shell_search: OpenShellSearch::Standard,
             adiis_switch: 0.1,
             scf_memory_mb: 512,
         }
@@ -854,17 +867,6 @@ fn electron_partition(ne: usize, multiplicity: usize) -> Result<(usize, usize)> 
     Ok((nb + unpaired, nb))
 }
 
-fn damp_density(raw: &Matrix, old: &Matrix, damping: f64) -> Matrix {
-    let mut next = raw.clone();
-    if damping > 0.0 {
-        for i in 0..next.as_slice().len() {
-            next.as_mut_slice()[i] =
-                (1.0 - damping) * raw.as_slice()[i] + damping * old.as_slice()[i];
-        }
-    }
-    next
-}
-
 fn sub(a: &Matrix, b: &Matrix) -> Matrix {
     let mut c = Matrix::zeros(a.rows, a.cols);
     for i in 0..c.as_slice().len() {
@@ -908,9 +910,11 @@ fn add(a: &Matrix, b: &Matrix) -> Matrix {
 /// `F^alpha = H + J[P] - K[P^alpha]` and
 /// `F^beta = H + J[P] - K[P^beta]`, with `P=P^alpha+P^beta`.
 pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
+    let (charge, multiplicity) =
+        crate::system::resolve_charge_multiplicity(m, opt.charge, opt.multiplicity)?;
     let b = Basis::build(m)?;
-    let ne = electron_count(m, opt.charge)?;
-    let (n_alpha, n_beta) = electron_partition(ne, opt.multiplicity)?;
+    let ne = electron_count(m, charge)?;
+    let (n_alpha, n_beta) = electron_partition(ne, multiplicity)?;
     if n_alpha > b.nao() || n_beta > b.nao() {
         return Err(XndoError::InvalidInput(
             "MINDO/3 electron count exceeds basis capacity".into(),
@@ -937,7 +941,20 @@ pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
     let s = build_overlap(m, &b)?;
     let h = build_hcore(m, &b, &s)?;
     let core = core_energy(m)?;
-    let damping = opt.damping.clamp(0.0, 0.95);
+    let controls = PathControls::new(
+        &ScfSettings {
+            e_tol_ev: opt.e_tol_ev,
+            p_tol: opt.p_tol,
+            max_scf: opt.max_scf,
+            adiis_switch: opt.adiis_switch,
+            level_shift_ev: opt.level_shift_ev,
+            damping: opt.damping,
+            penalty_start_ev: 0.0,
+            penalty_iters: 0,
+        },
+        opt.accelerator,
+        Vec::new(),
+    )?;
     let mut last_e = f64::INFINITY;
     let mut last_err = f64::INFINITY;
 
@@ -952,21 +969,20 @@ pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
         );
         for it in 1..=opt.max_scf {
             let f = build_fock_rhf(m, &b, &h, &p)?;
-            let f_use = accel.step(f.clone(), &p);
+            let f_use = controls.fock_to_diagonalise(accel.step(f.clone(), &p), &p, 2.0, it - 1);
             let (_eps, c) = symmetric_eigen(&f_use)?;
             let raw = c.leading_columns_gram(nocc, 2.0);
-            let pn = if accel.is_active() {
-                raw
-            } else {
-                damp_density(&raw, &p, damping)
-            };
+            let perr = raw.rms_difference(&p);
+            let pn = controls.damp(raw, &p);
             let eel = 0.5 * pn.frobenius_dot(&add(&h, &f));
-            let perr = pn.rms_difference(&p);
             let eerr = (eel - last_e).abs();
             p = pn;
             last_e = eel;
             last_err = perr;
-            if perr < opt.p_tol && eerr < opt.e_tol_ev {
+            if perr < opt.p_tol
+                && eerr < opt.e_tol_ev
+                && self_consistent(&build_fock_rhf(m, &b, &h, &p)?, &p, opt.p_tol)
+            {
                 let ff = build_fock_rhf(m, &b, &h, &p)?;
                 let (ee, cc) = symmetric_eigen(&ff)?;
                 p = cc.leading_columns_gram(nocc, 2.0);
@@ -1000,20 +1016,16 @@ pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
         // unpaired electron lands in is settled by the first Fock matrix, and a
         // guess can get that ordering wrong in a way no amount of converging
         // undoes. See `scf_accel::open_shell_starts`.
-        let solve = |start: (Matrix, Matrix)| -> Result<Mindo3Result> {
-            let (mut pa, mut pb) = start;
+        let solve = |start: OpenShellStart| -> Result<Mindo3Result> {
+            let (mut pa, mut pb, mode) = start;
             let mut last_e = f64::INFINITY;
             let mut last_err = f64::INFINITY;
             // One accelerator for both spin channels. They are *not* independent --
             // each Fock matrix is built from the total density, so it depends on the
             // other channel's -- and the textbook UHF-DIIS error vector is the
             // stacked pair extrapolated with a single set of coefficients.
-            let mut accel = Accelerator::new_uhf(
-                b.nao(),
-                opt.accelerator,
-                opt.adiis_switch,
-                opt.scf_memory_mb,
-            );
+            let mut accel =
+                Accelerator::new_uhf(b.nao(), mode, opt.adiis_switch, opt.scf_memory_mb);
             for it in 1..=opt.max_scf {
                 let (fa, fb) = build_fock_uhf(m, &b, &h, &pa, &pb)?;
                 // The accelerator consumes the Fock matrix it extrapolates, but the
@@ -1021,30 +1033,30 @@ pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
                 // the extrapolated matrix is a fit, not `F[P]`, and pairing it with
                 // a density would report an energy the model never produced.
                 let (fa_use, fb_use) = accel.step_uhf(fa.clone(), fb.clone(), &pa, &pb);
+                let fa_use = controls.fock_to_diagonalise(fa_use, &pa, 1.0, it - 1);
+                let fb_use = controls.fock_to_diagonalise(fb_use, &pb, 1.0, it - 1);
                 let (_ea, ca) = symmetric_eigen(&fa_use)?;
                 let (_eb, cb) = symmetric_eigen(&fb_use)?;
                 let pa_raw = ca.leading_columns_gram(n_alpha, 1.0);
                 let pb_raw = cb.leading_columns_gram(n_beta, 1.0);
-                let (pa_next, pb_next) = if accel.is_active() {
-                    (pa_raw, pb_raw)
-                } else {
-                    (
-                        damp_density(&pa_raw, &pa, damping),
-                        damp_density(&pb_raw, &pb, damping),
-                    )
-                };
+                let perr = pa_raw.rms_difference(&pa).max(pb_raw.rms_difference(&pb));
+                let pa_next = controls.damp(pa_raw, &pa);
+                let pb_next = controls.damp(pb_raw, &pb);
                 let pt_next = add(&pa_next, &pb_next);
                 let eel = 0.5
                     * (pt_next.frobenius_dot(&h)
                         + pa_next.frobenius_dot(&fa)
                         + pb_next.frobenius_dot(&fb));
-                let perr = pa_next.rms_difference(&pa).max(pb_next.rms_difference(&pb));
                 let eerr = (eel - last_e).abs();
                 pa = pa_next;
                 pb = pb_next;
                 last_e = eel;
                 last_err = perr;
-                if perr < opt.p_tol && eerr < opt.e_tol_ev {
+                let consistent = |pa: &Matrix, pb: &Matrix| -> Result<bool> {
+                    let (fa, fb) = build_fock_uhf(m, &b, &h, pa, pb)?;
+                    Ok(self_consistent(&fa, pa, opt.p_tol) && self_consistent(&fb, pb, opt.p_tol))
+                };
+                if perr < opt.p_tol && eerr < opt.e_tol_ev && consistent(&pa, &pb)? {
                     let (fa2, fb2) = build_fock_uhf(m, &b, &h, &pa, &pb)?;
                     let (ea2, ca2) = symmetric_eigen(&fa2)?;
                     let (eb2, cb2) = symmetric_eigen(&fb2)?;
@@ -1084,11 +1096,46 @@ pub fn run_mindo3(m: &Molecule, opt: &Mindo3Options) -> Result<Mindo3Result> {
             })
         };
         let sad = initial_density(m, &b)?;
-        let uniform = uniform_valence_density(b.nao(), &valence_shells(m, &b)?);
-        return lowest_solution(
-            open_shell_starts(&sad, &uniform, n_alpha, n_beta),
+        return stable_lowest_solution(
+            open_shell_starts(
+                &sad,
+                &valence_shells(m, &b)?,
+                n_alpha,
+                n_beta,
+                &open_shell_accelerators(opt.accelerator, opt.open_shell_search),
+                opt.open_shell_search,
+            ),
             solve,
             |r| r.total_ev,
+            |_| true,
+            |r| match r.spin_density.as_ref() {
+                Some(s) => {
+                    let mut pa = r.density.clone();
+                    let mut pb = r.density.clone();
+                    for ((a, b), s) in pa
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(pb.as_mut_slice().iter_mut())
+                        .zip(s.as_slice())
+                    {
+                        *a = 0.5 * (*a + s);
+                        *b = 0.5 * (*b - s);
+                    }
+                    let fock = |pa: &Matrix, pb: &Matrix| -> Result<(Matrix, Matrix, f64)> {
+                        let (fa, fb) = build_fock_uhf(m, &b, &h, pa, pb)?;
+                        let pt = add(pa, pb);
+                        let e = 0.5
+                            * (pt.frobenius_dot(&h)
+                                + pa.frobenius_dot(&fa)
+                                + pb.frobenius_dot(&fb));
+                        Ok((fa, fb, e))
+                    };
+                    Ok(uhf_instability_escape(&pa, &pb, n_alpha, n_beta, &fock)?
+                        .map(|(pa, pb)| (pa, pb, opt.accelerator)))
+                }
+                None => Ok(None),
+            },
+            opt.open_shell_search == OpenShellSearch::Extended,
         );
     }
     Err(XndoError::ScfNotConverged {

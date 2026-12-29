@@ -79,7 +79,17 @@ fn method_capabilities_match_the_public_dispatchers() {
         ]
     );
     assert_eq!(methods_for_api("hessian"), methods_for_api("gradient"));
-    assert_eq!(methods_for_api("optimize"), methods_for_api("gradient"));
+    // ZINDO/S has gradients but no optimization (no physical minimum).
+    assert_eq!(
+        methods_for_api("optimize"),
+        vec![
+            Method::Cndo2,
+            Method::Indo,
+            Method::Mindo3,
+            Method::Mndo,
+            Method::MndoD,
+        ]
+    );
     assert_eq!(methods_for_api("excited_states"), vec![Method::ZindoS]);
     assert_eq!(methods_for_api("uv_vis_spectrum"), vec![Method::ZindoS]);
     assert_eq!(

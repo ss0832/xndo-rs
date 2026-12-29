@@ -155,3 +155,41 @@ pub(crate) fn back_rotate_hessian(h_rot: &Matrix, r0: &[[f64; 3]; 3]) -> Matrix 
     }
     h
 }
+
+/// `sin` of the polar angle from `+z` of the most nearly axial bond over
+/// every atom pair (`1.0` for a single atom).
+pub(crate) fn min_axis_sb_all(molecule: &Molecule) -> f64 {
+    let mut min_sb = 1.0_f64;
+    for (i, a) in molecule.atoms.iter().enumerate() {
+        for b in &molecule.atoms[i + 1..] {
+            let d = b.position - a.position;
+            let r = d.norm();
+            if r > 0.0 {
+                min_sb = min_sb.min((d.x * d.x + d.y * d.y).sqrt() / r);
+            }
+        }
+    }
+    min_sb
+}
+
+/// [`pick_generic_frame`] over every atom pair, for engines whose pair
+/// rotation loses its derivatives on the z-axis for any pair (the CNDO/2 and
+/// INDO Hessian). `None` when no candidate lifts every pair past 0.1.
+pub(crate) fn pick_generic_frame_all(molecule: &Molecule) -> Option<[[f64; 3]; 3]> {
+    const CAND: [(f64, f64, f64); 5] = [
+        (0.6, 0.7, 0.9),
+        (1.1, 0.5, 0.3),
+        (0.37, 1.05, 1.7),
+        (1.3, 0.85, 0.15),
+        (0.9, 1.25, 2.1),
+    ];
+    let mut best: Option<([[f64; 3]; 3], f64)> = None;
+    for (a, b, g) in CAND {
+        let r0 = euler_rotation(a, b, g);
+        let sb = min_axis_sb_all(&rotate_molecule(molecule, &r0));
+        if best.is_none_or(|(_, s)| sb > s) {
+            best = Some((r0, sb));
+        }
+    }
+    best.and_then(|(r0, sb)| (sb > 0.1).then_some(r0))
+}

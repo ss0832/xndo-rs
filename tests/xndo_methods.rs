@@ -244,6 +244,8 @@ fn executable_api_and_alias_matrix_is_explicit() {
         Method::Cndo2.api_names(),
         &[
             "single_point",
+            "orbital_energies",
+            "molden",
             "gradient",
             "forces",
             "optimize",
@@ -261,6 +263,8 @@ fn executable_api_and_alias_matrix_is_explicit() {
         Method::Mndo.api_names(),
         &[
             "single_point",
+            "orbital_energies",
+            "molden",
             "gradient",
             "forces",
             "optimize",
@@ -282,9 +286,10 @@ fn executable_api_and_alias_matrix_is_explicit() {
         Method::ZindoS.api_names(),
         &[
             "single_point",
+            "orbital_energies",
+            "molden",
             "gradient",
             "forces",
-            "optimize",
             "hessian",
             "frequencies",
             "excited_states",

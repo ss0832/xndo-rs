@@ -115,9 +115,19 @@ fn rotation_density(c: &Matrix, n_occ: usize, amplitudes: &[f64], occupation: f6
     density
 }
 
-fn coefficient_derivative(c: &Matrix, eps: &[f64], fock_mo: &Matrix) -> Result<Matrix> {
+/// Derivative of the canonical MO coefficients, and, when two degenerate
+/// orbitals are coupled by the perturbation, the reason the canonical
+/// derivative does not exist.
+///
+/// The density response does not need it -- a rotation inside a degenerate
+/// occupied (or virtual) set leaves the density unchanged -- so a ground-state
+/// Hessian of a symmetric molecule (methane, benzene, TiCl4) must not fail on
+/// it, as it did in 0.3.0. Excited-state derivatives built on canonical
+/// orbitals do need it, and refuse through [`RhfResponse::orbital_derivatives`].
+fn coefficient_derivative(c: &Matrix, eps: &[f64], fock_mo: &Matrix) -> (Matrix, Option<String>) {
     let nmo = c.cols;
     let mut derivative = Matrix::zeros(c.rows, nmo);
+    let mut degenerate = None;
     for p in 0..nmo {
         for q in 0..nmo {
             if p == q {
@@ -125,11 +135,11 @@ fn coefficient_derivative(c: &Matrix, eps: &[f64], fock_mo: &Matrix) -> Result<M
             }
             let gap = eps[p] - eps[q];
             if gap.abs() < 1.0e-10 {
-                if fock_mo[(q, p)].abs() > 1.0e-7 {
-                    return Err(XndoError::LinearAlgebra(format!(
+                if fock_mo[(q, p)].abs() > 1.0e-7 && degenerate.is_none() {
+                    degenerate = Some(format!(
                         "degenerate orbital response ({p},{q}) with nonzero coupling {:.3e}",
                         fock_mo[(q, p)]
-                    )));
+                    ));
                 }
                 continue;
             }
@@ -139,7 +149,7 @@ fn coefficient_derivative(c: &Matrix, eps: &[f64], fock_mo: &Matrix) -> Result<M
             }
         }
     }
-    Ok(derivative)
+    (derivative, degenerate)
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +158,19 @@ pub(crate) struct RhfResponse {
     pub fock_mo: Matrix,
     pub mo_coeff: Matrix,
     pub mo_energies: Vec<f64>,
+    /// Set when `mo_coeff` is not a valid canonical-orbital derivative
+    /// (see `coefficient_derivative`).
+    pub orbital_derivative_error: Option<String>,
+}
+
+impl RhfResponse {
+    /// Refuse when the canonical-orbital derivative does not exist.
+    pub(crate) fn orbital_derivatives(&self) -> Result<()> {
+        match &self.orbital_derivative_error {
+            Some(reason) => Err(XndoError::LinearAlgebra(reason.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Solve the static RHF CPHF equations for several Cartesian perturbations.
@@ -169,11 +192,13 @@ where
             .iter()
             .map(|skeleton_fock| {
                 let fock_mo = transform_to_mo(c, skeleton_fock);
+                let (mo_coeff, orbital_derivative_error) = coefficient_derivative(c, eps, &fock_mo);
                 Ok(RhfResponse {
                     density: Matrix::zeros(c.rows, c.rows),
-                    mo_coeff: coefficient_derivative(c, eps, &fock_mo)?,
+                    mo_coeff,
                     mo_energies: (0..c.cols).map(|p| fock_mo[(p, p)]).collect(),
                     fock_mo,
+                    orbital_derivative_error,
                 })
             })
             .collect();
@@ -212,7 +237,13 @@ where
             }
         }
     }
-    let amplitudes = solve_linear_matrix(&system, &rhs)?;
+    // An open-shell diatomic in a degenerate state (OH 2Pi) has an exact zero
+    // mode, the rotation of its pi pair about the bond, which the LU solve
+    // met or missed by rounding depending on the molecule's orientation. The
+    // right-hand side has no component along it, so the minimum-norm
+    // least-squares solution is the answer.
+    let amplitudes = solve_linear_matrix(&system, &rhs)
+        .or_else(|_| crate::linalg::solve_least_squares_matrix(&system, &rhs))?;
     skeleton_focks
         .iter()
         .enumerate()
@@ -223,11 +254,13 @@ where
             let density = rotation_density(c, n_occ, &column, 2.0);
             let fock = add_matrix(skeleton_fock, &response_fock(&density)?);
             let fock_mo = transform_to_mo(c, &fock);
+            let (mo_coeff, orbital_derivative_error) = coefficient_derivative(c, eps, &fock_mo);
             Ok(RhfResponse {
                 density,
-                mo_coeff: coefficient_derivative(c, eps, &fock_mo)?,
+                mo_coeff,
                 mo_energies: (0..c.cols).map(|p| fock_mo[(p, p)]).collect(),
                 fock_mo,
+                orbital_derivative_error,
             })
         })
         .collect()
@@ -243,6 +276,18 @@ pub(crate) struct UhfResponse {
     pub mo_coeff_beta: Matrix,
     pub mo_energies_alpha: Vec<f64>,
     pub mo_energies_beta: Vec<f64>,
+    /// As for [`RhfResponse`].
+    pub orbital_derivative_error: Option<String>,
+}
+
+impl UhfResponse {
+    /// Refuse when the canonical-orbital derivative does not exist.
+    pub(crate) fn orbital_derivatives(&self) -> Result<()> {
+        match &self.orbital_derivative_error {
+            Some(reason) => Err(XndoError::LinearAlgebra(reason.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -529,7 +574,13 @@ where
             }
         }
     }
-    let amplitudes = solve_linear_matrix(&system, &rhs)?;
+    // An open-shell diatomic in a degenerate state (OH 2Pi) has an exact zero
+    // mode, the rotation of its pi pair about the bond, which the LU solve
+    // met or missed by rounding depending on the molecule's orientation. The
+    // right-hand side has no component along it, so the minimum-norm
+    // least-squares solution is the answer.
+    let amplitudes = solve_linear_matrix(&system, &rhs)
+        .or_else(|_| crate::linalg::solve_least_squares_matrix(&system, &rhs))?;
     (0..skeleton_alpha.len())
         .map(|coordinate| {
             let alpha: Vec<f64> = (0..nova)
@@ -545,11 +596,14 @@ where
             let fock_beta = add_matrix(&skeleton_beta[coordinate], &induced_beta);
             let fock_alpha_mo = transform_to_mo(ca, &fock_alpha);
             let fock_beta_mo = transform_to_mo(cb, &fock_beta);
+            let (mo_coeff_alpha, alpha_error) = coefficient_derivative(ca, eps_a, &fock_alpha_mo);
+            let (mo_coeff_beta, beta_error) = coefficient_derivative(cb, eps_b, &fock_beta_mo);
             Ok(UhfResponse {
                 density_alpha,
                 density_beta,
-                mo_coeff_alpha: coefficient_derivative(ca, eps_a, &fock_alpha_mo)?,
-                mo_coeff_beta: coefficient_derivative(cb, eps_b, &fock_beta_mo)?,
+                mo_coeff_alpha,
+                mo_coeff_beta,
+                orbital_derivative_error: alpha_error.or(beta_error),
                 mo_energies_alpha: (0..ca.cols)
                     .map(|orbital| fock_alpha_mo[(orbital, orbital)])
                     .collect(),

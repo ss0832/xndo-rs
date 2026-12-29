@@ -49,8 +49,9 @@ use crate::overlap_numeric::overlap_sto;
 use crate::rotations::Rotation;
 use crate::scf::Reference;
 use crate::scf_accel::{
-    lowest_solution, open_shell_starts, sad_density_sp, split_by_spin, uniform_valence_density,
-    Accelerator, ScfAccelerator,
+    open_shell_accelerators, open_shell_starts, sad_density_sp, self_consistent, split_by_spin,
+    stable_lowest_solution, uhf_instability_escape, Accelerator, OpenShellSearch, OpenShellStart,
+    PathControls, ScfAccelerator, ScfSettings,
 };
 use crate::system::Molecule;
 use crate::zdo_gradient::{
@@ -239,7 +240,7 @@ fn validate_element(method: Method, z: u8) -> Result<CndoIndoElement> {
                 Ok(e)
             } else {
                 Err(XndoError::MissingParameter(format!(
-                    "MolDS-compatible INDO in xndo-rs 0.2.4 is enabled for H/Li/C/N/O; Z={z} is not enabled because its complete INDO one-centre parameter row is not bundled"
+                    "MolDS-compatible INDO is enabled for H/Li/C/N/O; Z={z} is not enabled because its complete INDO one-centre parameter row is not bundled"
                 )))
             }
         }
@@ -258,10 +259,20 @@ pub struct CndoIndoOptions {
     pub max_scf: usize,
     pub e_tol_ev: f64,
     pub p_tol: f64,
+    /// Density damping, `P_next = (1 - damping) P_new + damping P_old`, in
+    /// `[0, 1)`. It applies with or without an accelerator. Zero means none,
+    /// except with `ScfAccelerator::None`, where the plain iteration takes 0.20.
     pub damping: f64,
+    /// Virtual-space level shift in eV, `F + shift (I - P/n)`, RHF and UHF. It
+    /// changes only the path: the converged solution and the orbital energies
+    /// reported are those of the unshifted Fock matrix.
+    pub level_shift_ev: f64,
     /// SCF convergence accelerator. Defaults to A-DIIS then CDIIS, matching the
-    /// NDDO driver; `damping` applies only when this is `ScfAccelerator::None`.
+    /// NDDO driver.
     pub accelerator: ScfAccelerator,
+    /// How widely an open-shell SCF searches for the lowest solution;
+    /// `Standard` (the default) or `Extended`. See [`OpenShellSearch`].
+    pub open_shell_search: OpenShellSearch,
     /// Commutator norm below which A-DIIS hands over to CDIIS.
     pub adiis_switch: f64,
     /// Memory budget for the accelerator history, in MiB.
@@ -277,8 +288,10 @@ impl Default for CndoIndoOptions {
             max_scf: 300,
             e_tol_ev: 1.0e-8,
             p_tol: 1.0e-7,
-            damping: 0.20,
+            damping: 0.0,
+            level_shift_ev: 0.0,
             accelerator: ScfAccelerator::AdiisCdiis,
+            open_shell_search: OpenShellSearch::Standard,
             adiis_switch: 0.1,
             scf_memory_mb: 512,
         }
@@ -504,17 +517,6 @@ fn z_coefficient(a: usize, b: usize, k: usize) -> f64 {
     v
 }
 
-/// Mulliken auxiliary A_k(rho) = integral_1^inf x^k exp(-rho*x) dx.
-fn aux_a<S: Scalar>(k: usize, rho: S) -> S {
-    debug_assert!(rho.val() > 0.0);
-    let e = (-rho).exp();
-    let mut v = e / rho;
-    for n in 1..=k {
-        v = e / rho + v * (n as f64) / rho;
-    }
-    v
-}
-
 /// Mulliken auxiliary B_k(rho) = integral_-1^1 x^k exp(-rho*x) dx.
 fn aux_b<S: Scalar>(k: usize, rho: S) -> S {
     if rho.val().abs() < 1.0 {
@@ -543,14 +545,52 @@ fn aux_b<S: Scalar>(k: usize, rho: S) -> S {
     v
 }
 
+/// `A_k(rho) * exp(rho)`: the auxiliary integral with its exponential removed,
+/// so it stays finite at any separation.
+fn aux_a_scaled<S: Scalar>(k: usize, rho: S) -> S {
+    debug_assert!(rho.val() > 0.0);
+    let mut v = S::cst(1.0) / rho;
+    for n in 1..=k {
+        v = S::cst(1.0) / rho + v * (n as f64) / rho;
+    }
+    v
+}
+
+/// `B_k(rho) * exp(-|rho|)`, likewise.
+fn aux_b_scaled<S: Scalar>(k: usize, rho: S) -> S {
+    let abs = if rho.val() < 0.0 { -rho } else { rho };
+    if rho.val().abs() < 1.0 {
+        return aux_b(k, rho) * (-abs).exp();
+    }
+    // exp(rho) and exp(-rho), each divided by exp(|rho|).
+    let (ep, em) = if rho.val() >= 0.0 {
+        (S::cst(1.0), (-(abs * 2.0)).exp())
+    } else {
+        ((-(abs * 2.0)).exp(), S::cst(1.0))
+    };
+    let mut v = (ep - em) / rho;
+    for n in 1..=k {
+        let boundary = if n % 2 == 0 { ep - em } else { -ep - em };
+        v = boundary / rho + v * (n as f64) / rho;
+    }
+    v
+}
+
+/// Reduced overlap from the Mulliken auxiliaries.
+///
+/// `A_k(p)` carries `exp(-p)` and `B_k(q)` carries `exp(|q|)`. Evaluated
+/// separately they overflow to `0 * inf = NaN` once `p` passes about 709, which
+/// at CNDO/2 exponents is a few hundred Angstrom; the scaled forms keep the
+/// exponentials apart and combine them once, as `exp(|q| - p)`.
 fn reduced_overlap<S: Scalar>(a: usize, b: usize, alpha: S, beta: S) -> S {
     let p = (alpha + beta) * 0.5;
     let q = (alpha - beta) * 0.5;
+    let abs_q = if q.val() < 0.0 { -q } else { q };
     let mut sum = S::cst(0.0);
     for k in 0..=a + b {
-        sum = sum + aux_a(a + b - k, p) * aux_b(k, q) * z_coefficient(a, b, k);
+        sum = sum + aux_a_scaled(a + b - k, p) * aux_b_scaled(k, q) * z_coefficient(a, b, k);
     }
-    sum * 0.5
+    sum * (abs_q - p).exp() * 0.5
 }
 
 fn gamma_zero_one_way(na: usize, za: f64, nb: usize, zb: f64) -> f64 {
@@ -589,6 +629,13 @@ fn gamma_ev<S: Scalar>(a: &CndoIndoElement, b: &CndoIndoElement, r_bohr: S) -> S
     let nb = b.valence_shell as usize;
     let za = a.zeta_s;
     let zb = b.zeta_s;
+    // Once both Slater charge clouds have decayed (exp(-2 zeta R) below about
+    // 1e-26), gamma is the point-charge 1/R to machine precision. The series
+    // below cancels large terms against each other at such distances, so use
+    // the limit directly.
+    if 2.0 * za.min(zb) * r_bohr.val() > 60.0 {
+        return (S::cst(1.0) / r_bohr) * MOLDS.effective_hartree_ev();
+    }
     let gab = gamma_r_one_way(na, za, nb, zb, r_bohr);
     let gba = gamma_r_one_way(nb, zb, na, za, r_bohr);
     (gab + gba) * (0.5 * MOLDS.effective_hartree_ev())
@@ -690,7 +737,14 @@ fn permanent_dipole_au(m: &Molecule, b: &Basis, density: &Matrix) -> [f64; 3] {
         }
         mu[axis] -= electronic;
     }
-    mu
+    // About the centre of mass, so an ion's dipole does not depend on where the
+    // coordinate origin is (net charge = cores minus the density's trace).
+    let mut net = b.elements.iter().map(|e| e.core_charge).sum::<f64>();
+    for i in 0..n {
+        net -= density[(i, i)];
+    }
+    let c = crate::system::dipole_about_center_of_mass(m, net, Vec3::new(mu[0], mu[1], mu[2]));
+    [c.x, c.y, c.z]
 }
 
 fn dipole_debye(m: &Molecule, b: &Basis, density: &Matrix) -> ([f64; 3], f64) {
@@ -1045,17 +1099,6 @@ fn sub(a: &Matrix, b: &Matrix) -> Matrix {
     c
 }
 
-fn damp_density(raw: &Matrix, old: &Matrix, damping: f64) -> Matrix {
-    if damping <= 0.0 {
-        return raw.clone();
-    }
-    let mut out = raw.clone();
-    for i in 0..out.as_slice().len() {
-        out.as_mut_slice()[i] = (1.0 - damping) * raw.as_slice()[i] + damping * old.as_slice()[i];
-    }
-    out
-}
-
 fn charges(b: &Basis, p: &Matrix) -> Vec<f64> {
     let pop = atom_populations(b, p);
     b.elements
@@ -1116,9 +1159,11 @@ pub fn run_cndo_indo(
             "CNDO/2 or INDO requires at least one atom".into(),
         ));
     }
+    let (charge, multiplicity) =
+        crate::system::resolve_charge_multiplicity(m, opt.charge, opt.multiplicity)?;
     let b = Basis::build(m, method)?;
-    let ne = electron_count(&b, opt.charge)?;
-    let (n_alpha, n_beta) = electron_partition(ne, opt.multiplicity)?;
+    let ne = electron_count(&b, charge)?;
+    let (n_alpha, n_beta) = electron_partition(ne, multiplicity)?;
     if n_alpha > b.nao() || n_beta > b.nao() {
         return Err(XndoError::InvalidInput(format!(
             "{} electron count exceeds the {}-AO valence basis",
@@ -1147,7 +1192,20 @@ pub fn run_cndo_indo(
     let g = gamma_matrix(m, &b)?;
     let h = build_hcore(method, m, &b, &s, &g);
     let core = core_energy(m, &b)?;
-    let damping = opt.damping.clamp(0.0, 0.95);
+    let controls = PathControls::new(
+        &ScfSettings {
+            e_tol_ev: opt.e_tol_ev,
+            p_tol: opt.p_tol,
+            max_scf: opt.max_scf,
+            adiis_switch: opt.adiis_switch,
+            level_shift_ev: opt.level_shift_ev,
+            damping: opt.damping,
+            penalty_start_ev: 0.0,
+            penalty_iters: 0,
+        },
+        opt.accelerator,
+        Vec::new(),
+    )?;
     let mut last_energy = f64::INFINITY;
     let mut last_error = f64::INFINITY;
 
@@ -1162,22 +1220,21 @@ pub fn run_cndo_indo(
         );
         for it in 1..=opt.max_scf {
             let f = build_fock_rhf(method, &b, &h, &g, &p);
-            let f_use = accel.step(f, &p);
+            let f_use = controls.fock_to_diagonalise(accel.step(f, &p), &p, 2.0, it - 1);
             let (_, c) = symmetric_eigen(&f_use)?;
             let raw = c.leading_columns_gram(n_occ, 2.0);
-            let p_next = if accel.is_active() {
-                raw
-            } else {
-                damp_density(&raw, &p, damping)
-            };
+            let p_error = raw.rms_difference(&p);
+            let p_next = controls.damp(raw, &p);
             let f_next = build_fock_rhf(method, &b, &h, &g, &p_next);
             let electronic = 0.5 * p_next.frobenius_dot(&add(&h, &f_next));
-            let p_error = p_next.rms_difference(&p);
             let e_error = (electronic - last_energy).abs();
             p = p_next;
             last_energy = electronic;
             last_error = p_error;
-            if p_error < opt.p_tol && e_error < opt.e_tol_ev {
+            if p_error < opt.p_tol
+                && e_error < opt.e_tol_ev
+                && self_consistent(&build_fock_rhf(method, &b, &h, &g, &p), &p, opt.p_tol)
+            {
                 let f_final = build_fock_rhf(method, &b, &h, &g, &p);
                 let (eps, coeff) = symmetric_eigen(&f_final)?;
                 let p_final = coeff.leading_columns_gram(n_occ, 2.0);
@@ -1214,48 +1271,44 @@ pub fn run_cndo_indo(
         // unpaired electron is assigned by the *first* Fock matrix, which a guess
         // can order wrongly in a way converging harder never undoes. See
         // `scf_accel::open_shell_starts`.
-        let solve = |start: (Matrix, Matrix)| -> Result<CndoIndoResult> {
-            let (mut pa, mut pb) = start;
+        let solve = |start: OpenShellStart| -> Result<CndoIndoResult> {
+            let (mut pa, mut pb, mode) = start;
             let mut last_energy = f64::INFINITY;
             let mut last_error = f64::INFINITY;
             // One accelerator for both spin channels. They are *not* independent --
             // each Fock matrix is built from the total density, so it depends on the
             // other channel's -- and the textbook UHF-DIIS error vector is the
             // stacked pair extrapolated with a single set of coefficients.
-            let mut accel = Accelerator::new_uhf(
-                b.nao(),
-                opt.accelerator,
-                opt.adiis_switch,
-                opt.scf_memory_mb,
-            );
+            let mut accel =
+                Accelerator::new_uhf(b.nao(), mode, opt.adiis_switch, opt.scf_memory_mb);
             for it in 1..=opt.max_scf {
                 let (fa, fb) = build_fock_uhf(method, &b, &h, &g, &pa, &pb);
                 let (fa_use, fb_use) = accel.step_uhf(fa, fb, &pa, &pb);
+                let fa_use = controls.fock_to_diagonalise(fa_use, &pa, 1.0, it - 1);
+                let fb_use = controls.fock_to_diagonalise(fb_use, &pb, 1.0, it - 1);
                 let (_, ca) = symmetric_eigen(&fa_use)?;
                 let (_, cb) = symmetric_eigen(&fb_use)?;
                 let pa_raw = ca.leading_columns_gram(n_alpha, 1.0);
                 let pb_raw = cb.leading_columns_gram(n_beta, 1.0);
-                let (pa_next, pb_next) = if accel.is_active() {
-                    (pa_raw, pb_raw)
-                } else {
-                    (
-                        damp_density(&pa_raw, &pa, damping),
-                        damp_density(&pb_raw, &pb, damping),
-                    )
-                };
+                let p_error = pa_raw.rms_difference(&pa).max(pb_raw.rms_difference(&pb));
+                let pa_next = controls.damp(pa_raw, &pa);
+                let pb_next = controls.damp(pb_raw, &pb);
                 let (fa_next, fb_next) = build_fock_uhf(method, &b, &h, &g, &pa_next, &pb_next);
                 let pt_next = add(&pa_next, &pb_next);
                 let electronic = 0.5
                     * (pt_next.frobenius_dot(&h)
                         + pa_next.frobenius_dot(&fa_next)
                         + pb_next.frobenius_dot(&fb_next));
-                let p_error = pa_next.rms_difference(&pa).max(pb_next.rms_difference(&pb));
                 let e_error = (electronic - last_energy).abs();
                 pa = pa_next;
                 pb = pb_next;
                 last_energy = electronic;
                 last_error = p_error;
-                if p_error < opt.p_tol && e_error < opt.e_tol_ev {
+                let consistent = |pa: &Matrix, pb: &Matrix| {
+                    let (fa, fb) = build_fock_uhf(method, &b, &h, &g, pa, pb);
+                    self_consistent(&fa, pa, opt.p_tol) && self_consistent(&fb, pb, opt.p_tol)
+                };
+                if p_error < opt.p_tol && e_error < opt.e_tol_ev && consistent(&pa, &pb) {
                     let (fa0, fb0) = build_fock_uhf(method, &b, &h, &g, &pa, &pb);
                     let (eps_a, ca) = symmetric_eigen(&fa0)?;
                     let (eps_b, cb) = symmetric_eigen(&fb0)?;
@@ -1301,11 +1354,46 @@ pub fn run_cndo_indo(
         };
         let shells = valence_shells(m, &b);
         let sad = sad_density_sp(b.nao(), &shells);
-        let uniform = uniform_valence_density(b.nao(), &shells);
-        return lowest_solution(
-            open_shell_starts(&sad, &uniform, n_alpha, n_beta),
+        return stable_lowest_solution(
+            open_shell_starts(
+                &sad,
+                &shells,
+                n_alpha,
+                n_beta,
+                &open_shell_accelerators(opt.accelerator, opt.open_shell_search),
+                opt.open_shell_search,
+            ),
             solve,
             |r| r.total_ev,
+            |_| true,
+            |r| match r.spin_density.as_ref() {
+                Some(s) => {
+                    let mut pa = r.density.clone();
+                    let mut pb = r.density.clone();
+                    for ((a, b), s) in pa
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(pb.as_mut_slice().iter_mut())
+                        .zip(s.as_slice())
+                    {
+                        *a = 0.5 * (*a + s);
+                        *b = 0.5 * (*b - s);
+                    }
+                    let fock = |pa: &Matrix, pb: &Matrix| -> Result<(Matrix, Matrix, f64)> {
+                        let (fa, fb) = build_fock_uhf(method, &b, &h, &g, pa, pb);
+                        let pt = add(pa, pb);
+                        let e = 0.5
+                            * (pt.frobenius_dot(&h)
+                                + pa.frobenius_dot(&fa)
+                                + pb.frobenius_dot(&fb));
+                        Ok((fa, fb, e))
+                    };
+                    Ok(uhf_instability_escape(&pa, &pb, n_alpha, n_beta, &fock)?
+                        .map(|(pa, pb)| (pa, pb, opt.accelerator)))
+                }
+                None => Ok(None),
+            },
+            opt.open_shell_search == OpenShellSearch::Extended,
         );
     }
 
@@ -1316,7 +1404,28 @@ pub fn run_cndo_indo(
 }
 
 /// Analytic Cartesian ground-state gradient in eV/Bohr.
+///
+/// Like [`analytic_ground_hessian`], a molecule with a bond on the z-axis is
+/// evaluated in a generic frame: the pair rotation's fixed frame there loses
+/// the derivative across that bond, and the gradient of a CO2 bent off the
+/// axis came out 42 percent low across it.
 pub(crate) fn analytic_ground_gradient(
+    m: &Molecule,
+    method: Method,
+    opt: &CndoIndoOptions,
+) -> Result<(CndoIndoResult, Vec<Vec3>)> {
+    if crate::frame::min_axis_sb_all(m) < crate::frame::Z_AXIS_TOL {
+        if let Some(r0) = crate::frame::pick_generic_frame_all(m) {
+            let rotated = crate::frame::rotate_molecule(m, &r0);
+            let (_, gradient) = analytic_ground_gradient_core(&rotated, method, opt)?;
+            let result = run_cndo_indo(m, method, opt)?;
+            return Ok((result, crate::frame::back_rotate_gradient(&gradient, &r0)));
+        }
+    }
+    analytic_ground_gradient_core(m, method, opt)
+}
+
+fn analytic_ground_gradient_core(
     m: &Molecule,
     method: Method,
     opt: &CndoIndoOptions,
@@ -1386,7 +1495,34 @@ pub(crate) fn analytic_ground_gradient(
 }
 
 /// Fully analytic Cartesian ground-state Hessian in eV/Bohr^2.
+///
+/// The pair rotation behind the overlap blocks takes a fixed frame for a bond
+/// on the z-axis, which drops that pair's second derivatives across the
+/// bond: a molecule with any bond along z (CO2 or HCN on the axis, water with
+/// an O-H along z) came out with a wrong bending block (CO2's bend at
+/// 226 cm-1 instead of 570). Such a molecule is evaluated in a generic frame
+/// and the gradient and Hessian are rotated back, as the MNDO Hessian does.
 pub fn analytic_ground_hessian(
+    m: &Molecule,
+    method: Method,
+    opt: &CndoIndoOptions,
+) -> Result<(CndoIndoResult, Vec<Vec3>, Matrix)> {
+    if crate::frame::min_axis_sb_all(m) < crate::frame::Z_AXIS_TOL {
+        if let Some(r0) = crate::frame::pick_generic_frame_all(m) {
+            let rotated = crate::frame::rotate_molecule(m, &r0);
+            let (_, gradient, hessian) = analytic_ground_hessian_core(&rotated, method, opt)?;
+            let result = run_cndo_indo(m, method, opt)?;
+            return Ok((
+                result,
+                crate::frame::back_rotate_gradient(&gradient, &r0),
+                crate::frame::back_rotate_hessian(&hessian, &r0),
+            ));
+        }
+    }
+    analytic_ground_hessian_core(m, method, opt)
+}
+
+fn analytic_ground_hessian_core(
     m: &Molecule,
     method: Method,
     opt: &CndoIndoOptions,

@@ -1,55 +1,64 @@
-# Validation status for xndo-rs 0.3.0
+# Validation status for xndo-rs 1.0.0
 
 This record separates executable checks, finite-difference validation,
-independent-oracle evidence, and scientific scope boundaries.
+independent-oracle evidence, and scientific scope boundaries. Known
+limitations are in `docs/limitations.md`.
 
 ## Build and API validation
 
-The release was checked on Windows with one Cargo build job:
+The 1.0.0 release was checked on Linux x86_64 (Rust 1.100 stable, CPython
+3.13) with:
 
 ```text
-cargo check --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
-cargo test --all-targets --all-features
-cargo test --test derivative_fd_matrix --all-features -- --ignored --nocapture --test-threads=1
-maturin build --release --out dist
-maturin sdist --out dist
-python -m pytest -q tests/test_python.py tests/test_python_api.py
-python -m twine check dist/*
+cargo test --release --all-targets
+cargo test --release --test derivative_fd_matrix -- --ignored
+cargo clippy --release --all-targets --all-features -- -D warnings
+cargo kani                                   # bounded proofs, see below
+maturin build --release / maturin sdist
+python -m pytest tests/test_python.py tests/test_python_api.py tests/test_v1_regressions.py
+python tools/collect_rust_licenses.py --check
 python tools/validate_legacy_parameters.py
 python tools/validate_cndo_indo_wiring.py
 python tools/validate_method_aliases.py
-```
-
-Since 0.3.0 the release also runs:
-
-```text
-python tools/privacy_scan.py --tree .
-python tools/collect_rust_licenses.py --check
-python tools/oracle/build_reference_set.py --check    # needs the oracle binaries
 python tools/study/render_report.py --check
+python tools/privacy_scan.py --tree .
 ```
 
 Results:
 
-- 195 ordinary Rust tests passed; 0 failed;
-- both ignored full finite-difference release tests passed explicitly;
-- 30 tests passed against the installed CPython 3.9+ ABI3 wheel, including
-  Python-native and ASE RHF, UHF, RHF-CIS, UCIS, and six-method optimization
-  workflows;
-- strict Clippy and rustdoc both passed with `-D warnings`; this includes the
-  61 Clippy findings and seven private-item documentation links inherited from
-  the input source;
-- the Rust, Python-native, and ASE surfaces executed at runtime; CLI
-  optimization converged for CNDO/2, INDO, MNDO, MNDO/d, MINDO/3, and ZINDO/S
-  while accepting custom iteration, gradient-tolerance, and history controls;
-- all parameter SHA-256, sentinel, row-count, wiring, and alias audits passed;
-- wheel and single-root source distribution passed `twine check`.
+- 261 Rust tests passed, 0 failed; the 2 ignored full finite-difference tests
+  passed when run explicitly (0.3.0 had 195 passing tests);
+- 50 Python tests passed against the installed ABI3 wheel (0.3.0 had 32);
+- Clippy and rustdoc passed with `-D warnings`;
+- the licence, parameter, wiring, alias, report and privacy checks passed;
+- the runnable Rust examples in `README.md` and `docs/rust-api.md` and the
+  Python examples in `README.md` and `docs/python-api.md` ran (two Python
+  fragments that leave the coordinates to the reader ran with coordinates
+  supplied); the CLI examples in `README.md` ran.
 
-ASE 3.29.0 emitted six `DeprecationWarning` messages from its own array-shape
-assignment when used with NumPy 2.5.1. They are not Rust compiler or xndo-rs
-runtime warnings.
+Not run: Windows, macOS, Python versions other than 3.13, and any aarch64
+build (none was produced or tested).
+
+## Formal proofs
+
+Four bounded proofs run with Kani 0.69 (`cargo kani --lib -Z unstable-options
+--ignore-global-asm`; the flag is needed because the `pulp` SIMD crate
+contains global assembly, which none of the proved functions reaches):
+
+| proof | what it establishes |
+| --- | --- |
+| `scf_accel::proofs::diis_depth_is_bounded` | for every basis size, slot size and memory budget (all of `usize`), the DIIS depth is between 2 and its cap and the memory test does not overflow |
+| `sto::proofs::table_row_is_the_shell_s_row` | for every `(n, l)` the STO table row is inside the table, and for every real shell (`l < n <= 5`, `l <= 4`) it is that shell's row |
+| `system::proofs::z_to_symbol_is_total` | every `u8` atomic number maps to a symbol exactly when it is 1 to 118, without an out-of-bounds index |
+| `zindo::proofs::active_window_is_in_range` | for up to four orbitals, every occupied count, every window size (all of `usize`) and any orbital energies, the CIS window stays inside the orbital range, and a refused window names a larger one that fits |
+
+The proofs found two overflows, both fixed in 1.0.0: the DIIS memory test
+multiplied without saturating (a budget above 2^44 MiB wrapped), and a CIS
+window count near `usize::MAX` wrapped `nocc + n`. Scope: these are integer
+and index properties of four functions; nothing about floating-point
+accuracy, the SCF or the derivatives is proved. A proof that the atomic
+spin-sign choice of the extended open-shell search is optimal ran out of the
+verifier's memory even for two atoms and was dropped; a unit test covers it.
 
 ## Analytic derivative validation
 
@@ -82,16 +91,23 @@ distorted CH3, NH2, and HO2 radicals.
 
 OH is retained. Its ZINDO/S UHF ground gradient agrees with reconverged energy
 differences to 1.01e-7 eV/Bohr, and its vertical UCIS spectrum is tested.
-State-specific UHF Hessians and UCIS derivatives for an open-shell diatomic are
-not unique on the degenerate electronic surface without a state-averaged or
-diabatic definition, so those APIs return an explicit error. State-specific
+The UHF Hessian of an open-shell diatomic (OH, NO, O2) is the Hessian of the UHF
+solution the SCF reaches and agrees with finite differences of the analytic
+gradient for every method; until v1.0.0 ZINDO/S refused every diatomic UHF
+Hessian, even O2's non-degenerate triplet. State-specific UCIS derivatives for
+an open-shell diatomic are not unique on the degenerate electronic surface
+without a state-averaged or diabatic definition, so those APIs return an
+explicit error. State-specific
 CIS/UCIS derivatives likewise require root separation of at least 0.0001 eV;
 vertical spectra remain available for closer roots.
 
 No empirical rescaling or relaxed tolerance is used to conceal an SCF branch
 change, orbital degeneracy, or root crossing.
 
-These numbers are unchanged from 0.2.4, and that is itself worth recording.
+These numbers were measured for 0.3.0; the 1.0.0 test suite still enforces
+them (the fixes since then were confirmed against the same finite differences,
+and add the z-axis-bond and open-shell diatomic cases). They were unchanged from
+0.2.4, and that is itself worth recording.
 0.3.0 fixed a defect in which all three coupled-perturbed solvers returned their
 last iterate after running out of iterations without saying so, which means
 every Hessian in every release up to 0.2.4 was built from a response that had
@@ -102,7 +118,8 @@ was not, and now is.
 
 ## Independent oracle evidence
 
-This is the part of this document that changed most in 0.3.0. Through 0.2.4 the
+This part changed most in 0.3.0; 1.0.0 added the two transition-metal suites
+and the ZINDO/S ground dipole. Through 0.2.4 the
 record said, correctly, that no oracle binary had been run: the evidence was
 frozen values and finite differences. It now rests on three oracle programs,
 each one the program the method's own parameters came from.
@@ -111,13 +128,15 @@ each one the program the method's own parameters came from.
 | --- | --- | ---: | ---: | ---: |
 | MNDO | OpenMOPAC 23.2.5 | 51 | 19 | 309 |
 | MNDO/d | OpenMOPAC 23.2.5 | 37 | 17 | 230 |
-| ZINDO/S | OpenMOPAC 23.2.5 `INDO` | 41 | 10 | 465 |
+| ZINDO/S | OpenMOPAC 23.2.5 `INDO` | 41 | 10 | 489 |
 | ZINDO/S CIS | OpenMOPAC 23.2.5 `INDO CIS` | 24 | 10 | 322 |
+| ZINDO/S transition metals | OpenMOPAC 23.2.5 `INDO` | 26 | 19 | 758 |
+| ZINDO/S transition-metal CIS | OpenMOPAC 23.2.5 `INDO CIS` | 26 | 19 | 405 |
 | CNDO/2 | MolDS 0.3.1 | 17 | 6 | 270 |
 | INDO | MolDS 0.3.1 | 14 | 5 | 208 |
 | MINDO/3 | MOPAC7 1.15 | 36 | 10 | 611 |
 
-2415 independent scalar comparisons. An "independent point" is one scalar the
+3602 independent scalar comparisons over 272 molecules. An "independent point" is one scalar the
 oracle printed and this crate produced separately, with derived quantities and
 symmetry-forced zeros excluded and linear constraints (charges summing to the
 molecular charge) discounted. The harness computes the count and a meta-test
@@ -127,8 +146,9 @@ Worst observed deviation per quantity, per suite, is printed on every run and
 committed beside each tolerance floor. No floor may be raised without the
 measurement that justifies it in the same commit.
 
-**The list of known disagreements is empty.** Every deviation the suites found
-was either fixed at the root or shown to be the oracle's own arithmetic:
+**No disagreement is left unexplained.** Every deviation the suites found was
+either fixed at the root or shown to be the oracle's own arithmetic or a
+documented difference (`tests/data/ORACLE_NOTES.md` items 21, 24, 27 and 31):
 
 - MNDO germane (1.209e-3 kcal/mol) and MNDO/d H2S (9.014e-4) sit at the branch
   point of MOPAC's truncated B-integral series, confirmed by locating the

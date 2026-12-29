@@ -16,7 +16,7 @@
 //! on a symmetry-broken solution for BH and fail to converge on benzene (see
 //! `tests/data/ORACLE_NOTES.md` items 18 and 19).
 
-use crate::error::Result;
+use crate::error::{Result, XndoError};
 use crate::linalg::Matrix;
 
 /// SCF charge-convergence accelerator.
@@ -100,7 +100,8 @@ pub(crate) fn uniform_valence_density(nao: usize, atoms: &[(usize, usize, f64)])
 /// A closed shell gets exactly one: `P/2` in each channel from the SAD density,
 /// so nothing about a restricted or spin-symmetric run changes.
 ///
-/// An open shell gets two, and the caller is expected to run them all and keep
+/// An open shell gets two under [`OpenShellSearch::Standard`] (six under
+/// `Extended`, described there), and the caller is expected to run them all and keep
 /// the variationally **lowest** converged solution. That is not belt and
 /// braces; it is load-bearing, because of where an open-shell SCF makes its
 /// most consequential decision:
@@ -128,42 +129,317 @@ pub(crate) fn uniform_valence_density(nao: usize, atoms: &[(usize, usize, f64)])
 /// alone -- and costs one extra SCF, and only for open shells.
 pub(crate) fn open_shell_starts(
     sad: &Matrix,
-    uniform: &Matrix,
+    shells: &[(usize, usize, f64)],
     n_alpha: usize,
     n_beta: usize,
-) -> Vec<(Matrix, Matrix)> {
+    accelerators: &[ScfAccelerator],
+    search: OpenShellSearch,
+) -> Vec<OpenShellStart> {
     let first = split_by_spin(sad, n_alpha, n_beta);
+    let default = accelerators
+        .first()
+        .copied()
+        .unwrap_or(ScfAccelerator::AdiisCdiis);
     if n_alpha == n_beta {
-        return vec![first];
+        return vec![(first.0, first.1, default)];
     }
-    vec![first, split_by_spin(uniform, n_alpha, n_beta)]
+    let nao = sad.rows;
+    let uniform = split_by_spin(&uniform_valence_density(nao, shells), n_alpha, n_beta);
+    if search == OpenShellSearch::Standard {
+        return vec![(first.0, first.1, default), (uniform.0, uniform.1, default)];
+    }
+    let densities = [
+        first,
+        uniform,
+        high_spin_atoms(sad, shells, n_alpha, n_beta),
+    ];
+    let mut modes: Vec<ScfAccelerator> = Vec::new();
+    for &mode in accelerators {
+        if !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    let mut starts = Vec::new();
+    for (pa, pb) in densities {
+        for &mode in &modes {
+            starts.push((pa.clone(), pb.clone(), mode));
+        }
+    }
+    starts
 }
 
-/// Run an SCF from each start and keep the variationally lowest solution.
+/// How widely an open-shell (UHF with unequal alpha and beta counts) SCF
+/// searches for the lowest solution.
 ///
-/// The companion to [`open_shell_starts`]. Ties go to the earlier start, with a
-/// margin far wider than the noise between two runs that reached the same fixed
-/// point and far narrower than the gap between two different ones, so the
-/// answer does not depend on which of two identical solutions came first.
+/// An open-shell SCF can converge to more than one solution, and which one it
+/// reaches depends on where it starts and how it is accelerated. `Standard`
+/// runs the two starts of earlier releases (the superposition of atomic
+/// densities and the uniformly filled valence shell) with the requested
+/// accelerator, and is the default. It can stop on a higher solution: a
+/// TiH2 triplet whose energy jumped 13.8 meV when an atom moved by 1e-4
+/// Angstrom, an O-H radical stretched past 6 Angstrom that came back as the
+/// wrong spin arrangement or as an O+ H- ion pair, eV above the neutral one.
+/// `Extended` adds a third start, the separated neutral atoms in their
+/// high-spin states with the atomic spins pointed to give the molecule's
+/// spin, and runs every start with plain CDIIS as well as with the requested
+/// accelerator; each converged run is tested for UHF instability and
+/// followed down if it has one, and the lowest of all six is kept, so the
+/// result is never above the `Standard` one. It costs
+/// about three times as many SCF runs, for open shells only; closed shells
+/// are unaffected by the setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenShellSearch {
+    /// Two starts with the requested accelerator (the behaviour of 0.3.0).
+    #[default]
+    Standard,
+    /// Three starts, each with the requested accelerator and with CDIIS.
+    Extended,
+}
+
+impl OpenShellSearch {
+    /// Parse `"standard"` or `"extended"`, ignoring case and surrounding space.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "extended" => Some(Self::Extended),
+            _ => None,
+        }
+    }
+}
+
+/// One open-shell SCF start: the two spin densities, and the accelerator to
+/// converge them with.
+pub(crate) type OpenShellStart = (Matrix, Matrix, ScfAccelerator);
+
+/// The accelerators an open-shell SCF is run with: the caller's, and under
+/// [`OpenShellSearch::Extended`] plain CDIIS as well. A-DIIS and CDIIS settle on different fixed points often enough --
+/// a TiH2 triplet whose default run stopped 13.8 meV above the solution
+/// CDIIS alone reaches -- that keeping the lower of the two is the cheap
+/// way to honour "lowest solution".
+pub(crate) fn open_shell_accelerators(
+    requested: ScfAccelerator,
+    search: OpenShellSearch,
+) -> Vec<ScfAccelerator> {
+    // Plain iteration (`accelerator = None`, `use_diis = false`) is a request
+    // to run without DIIS at all, so the extended search keeps it too and only
+    // adds starts.
+    if search == OpenShellSearch::Standard
+        || requested == ScfAccelerator::Cdiis
+        || requested == ScfAccelerator::None
+    {
+        vec![requested]
+    } else {
+        vec![requested, ScfAccelerator::Cdiis]
+    }
+}
+
+/// Spin densities of the separated neutral atoms, each in its own Hund
+/// ground configuration, with the atomic spins pointed up or down so that
+/// they add to the molecule's `n_alpha - n_beta`.
 ///
-/// A start that fails to converge is not fatal while another succeeds; the
-/// first error is kept and returned only if every start fails.
-pub(crate) fn lowest_solution<R>(
-    starts: Vec<(Matrix, Matrix)>,
-    mut solve: impl FnMut((Matrix, Matrix)) -> Result<R>,
+/// It is the start that knows what a stretched bond dissociates to. On a
+/// long O-H the other starts can settle on an O+ H- ion pair or on the wrong
+/// arrangement of the oxygen spins, some eV above the neutral O triplet plus
+/// H doublet that this start puts in place from the first iteration.
+///
+/// Each atom's configuration comes from the diagonal of the superposition of
+/// atomic densities (`sad`), which already holds the engine's free-atom
+/// occupation of each valence AO (s before p, empty d on a main-group atom
+/// with a d basis, the metal's d count). Every AO with `n` electrons gets
+/// `min(n, 1)` alpha and the rest beta: the spherically averaged Hund
+/// configuration (carbon s(1,1) p(2/3,0), two unpaired electrons). The
+/// atomic spins are then signed by an exact subset choice so that their sum
+/// is as close to the target as the atoms allow, and any remaining
+/// difference in each channel, from a net charge or an unreachable target,
+/// is spread over the AOs with room for it, so no AO holds more than one
+/// electron of either spin.
+pub(crate) fn high_spin_atoms(
+    sad: &Matrix,
+    shells: &[(usize, usize, f64)],
+    n_alpha: usize,
+    n_beta: usize,
+) -> (Matrix, Matrix) {
+    let nao = sad.rows;
+    let atoms: Vec<(usize, usize)> = shells
+        .iter()
+        .filter(|(_, norb, _)| *norb > 0)
+        .map(|&(offset, norb, _)| (offset, norb))
+        .collect();
+    let occupation = |mu: usize| sad[(mu, mu)].clamp(0.0, 2.0);
+    // Each atom's unpaired-electron count (alpha minus beta), a whole number.
+    let spins: Vec<i64> = atoms
+        .iter()
+        .map(|&(offset, norb)| {
+            let s: f64 = (offset..offset + norb)
+                .map(|mu| {
+                    let n = occupation(mu);
+                    let a = n.min(1.0);
+                    a - (n - a)
+                })
+                .sum();
+            s.round() as i64
+        })
+        .collect();
+    let target = n_alpha as i64 - n_beta as i64;
+    let up = choose_spin_signs(&spins, target);
+    let mut pa = Matrix::zeros(nao, nao);
+    let mut pb = Matrix::zeros(nao, nao);
+    for (k, &(offset, norb)) in atoms.iter().enumerate() {
+        for mu in offset..offset + norb {
+            let n = occupation(mu);
+            let (major, minor) = (n.min(1.0), n - n.min(1.0));
+            let (a, b) = if up[k] {
+                (major, minor)
+            } else {
+                (minor, major)
+            };
+            pa[(mu, mu)] = a;
+            pb[(mu, mu)] = b;
+        }
+    }
+    fit_to_count(&mut pa, n_alpha);
+    fit_to_count(&mut pb, n_beta);
+    (pa, pb)
+}
+
+/// Signs for the atomic spins (`true` = up) whose signed sum is closest to
+/// `target`, found exactly by a reachable-sums table over the atoms. Ties
+/// keep earlier atoms up. Large molecules (where the table would be big) fall
+/// back to flipping the largest spins first while the sum stays at or above
+/// the target.
+fn choose_spin_signs(spins: &[i64], target: i64) -> Vec<bool> {
+    let total: i64 = spins.iter().sum();
+    let mut up = vec![true; spins.len()];
+    // Flipping atom k lowers the sum by 2 * spin_k; we want a set of flips
+    // whose spins add up to (total - target) / 2.
+    let want = (total - target).max(0);
+    if want == 0 {
+        return up;
+    }
+    let cells = (spins.len() as i64).saturating_mul(total.max(1));
+    if cells <= 20_000_000 {
+        let limit = total.max(0) as usize;
+        // reach[s] = Some(k): the sum s of flipped spins is reachable, the
+        // last atom added being k.
+        let mut reach: Vec<Option<usize>> = vec![None; limit + 1];
+        let mut seen = vec![false; limit + 1];
+        seen[0] = true;
+        for (k, &s) in spins.iter().enumerate() {
+            if s <= 0 {
+                continue;
+            }
+            let s = s as usize;
+            for sum in (s..=limit).rev() {
+                if !seen[sum] && seen[sum - s] {
+                    seen[sum] = true;
+                    reach[sum] = Some(k);
+                }
+            }
+        }
+        // The reachable flipped sum f gives a total of `total - 2 f`.
+        let best = (0..=limit)
+            .filter(|&f| seen[f])
+            .min_by_key(|&f| ((total - 2 * f as i64) - target).abs())
+            .unwrap_or(0);
+        let mut f = best;
+        while f > 0 {
+            let k = reach[f].expect("reachable sum has a last atom");
+            up[k] = false;
+            f -= spins[k] as usize;
+        }
+        return up;
+    }
+    let mut order: Vec<usize> = (0..spins.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(spins[k]));
+    let mut sum = total;
+    for k in order {
+        if spins[k] > 0 && sum - 2 * spins[k] >= target {
+            up[k] = false;
+            sum -= 2 * spins[k];
+        }
+    }
+    up
+}
+
+/// Bring a diagonal spin density to `n` electrons without letting any AO go
+/// below 0 or above 1: electrons are added where there is room, in
+/// proportion to the room, and removed in proportion to what is there.
+fn fit_to_count(p: &mut Matrix, n: usize) {
+    let rows = p.rows;
+    let trace: f64 = (0..rows).map(|i| p[(i, i)]).sum();
+    let diff = n as f64 - trace;
+    if diff > 1.0e-12 {
+        let room: f64 = (0..rows).map(|i| 1.0 - p[(i, i)]).sum();
+        if room > 1.0e-12 {
+            let f = (diff / room).min(1.0);
+            for i in 0..rows {
+                let r = 1.0 - p[(i, i)];
+                p[(i, i)] += f * r;
+            }
+        }
+    } else if diff < -1.0e-12 && trace > 1.0e-12 {
+        let f = n as f64 / trace;
+        for i in 0..rows {
+            p[(i, i)] *= f;
+        }
+    }
+}
+
+/// Run an SCF from each start, keep the variationally lowest converged
+/// solution, and then test that solution for UHF instability.
+///
+/// DIIS-type accelerators converge to *stationary* points of the UHF energy,
+/// and a stationary point can be a saddle: a solution whose energy falls along
+/// some orbital rotation. Such a solution satisfies every convergence test and
+/// is still not the UHF ground state; on a slightly distorted NO2 radical the
+/// default settings used to stop on one 1.3 kcal/mol above the minimum that
+/// MOPAC reports, and said it had converged.
+///
+/// `escape` is the stability test ([`uhf_instability_escape`], or
+/// [`rhf_instability_escape`] for a closed shell, with the engine's own Fock
+/// builder; a start is then a pair of spin densities or a total density). When it finds a descent direction it returns a start on
+/// the far side of the saddle; the SCF is rerun from there and the new solution
+/// replaces the old one if it is lower by more than [`STABILITY_GAIN_EV`]. This
+/// repeats at most [`STABILITY_ROUNDS`] times. A solution that passes the test
+/// is returned unchanged, so stable cases give exactly the result they gave
+/// before the test existed.
+///
+/// A converged candidate is always preferred to one that stopped without
+/// converging, whatever their energies. A start that fails is not fatal while
+/// another succeeds; the first error is returned only if every start fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stable_lowest_solution<R, S>(
+    starts: Vec<S>,
+    mut solve: impl FnMut(S) -> Result<R>,
     energy: impl Fn(&R) -> f64,
+    converged: impl Fn(&R) -> bool,
+    mut escape: impl FnMut(&R) -> Result<Option<S>>,
+    escape_every: bool,
 ) -> Result<R> {
     debug_assert!(!starts.is_empty());
+    let better = |candidate: &R, current: &Option<R>| match current {
+        Some(current) => match (converged(candidate), converged(current)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => energy(candidate) < energy(current) - 1.0e-9,
+        },
+        None => true,
+    };
     let mut best: Option<R> = None;
     let mut first_error = None;
     for start in starts {
         match solve(start) {
-            Ok(candidate) => {
-                let better = match &best {
-                    Some(current) => energy(&candidate) < energy(current) - 1.0e-9,
-                    None => true,
-                };
-                if better {
+            Ok(mut candidate) => {
+                // Under `escape_every` (the extended open-shell search) every
+                // converged candidate is tested for instability before the
+                // lowest is chosen. Otherwise a candidate that is the lowest
+                // only before escaping can hide a lower solution that another
+                // start reaches by escaping, and the wider search would end
+                // above the narrower one.
+                if escape_every && converged(&candidate) {
+                    candidate = descend(candidate, &mut solve, &energy, &converged, &mut escape)?;
+                }
+                if better(&candidate, &best) {
                     best = Some(candidate);
                 }
             }
@@ -174,11 +450,537 @@ pub(crate) fn lowest_solution<R>(
             }
         }
     }
-    match (best, first_error) {
-        (Some(result), _) => Ok(result),
-        (None, Some(error)) => Err(error),
-        (None, None) => unreachable!("lowest_solution was given no starts"),
+    let best = match (best, first_error) {
+        (Some(result), _) => result,
+        (None, Some(error)) => return Err(error),
+        (None, None) => unreachable!("stable_lowest_solution was given no starts"),
+    };
+    if escape_every || !converged(&best) {
+        return Ok(best);
     }
+    descend(best, &mut solve, &energy, &converged, &mut escape)
+}
+
+/// Follow the stability escape from one converged solution while each
+/// restart lowers the energy.
+fn descend<R, S>(
+    mut best: R,
+    solve: &mut impl FnMut(S) -> Result<R>,
+    energy: &impl Fn(&R) -> f64,
+    converged: &impl Fn(&R) -> bool,
+    escape: &mut impl FnMut(&R) -> Result<Option<S>>,
+) -> Result<R> {
+    for _ in 0..STABILITY_ROUNDS {
+        let Some(start) = escape(&best)? else {
+            break;
+        };
+        match solve(start) {
+            Ok(candidate)
+                if converged(&candidate)
+                    && energy(&candidate) < energy(&best) - STABILITY_GAIN_EV =>
+            {
+                best = candidate;
+            }
+            _ => break,
+        }
+    }
+    Ok(best)
+}
+
+/// Energy a restart must gain, in eV, to replace the solution it started from.
+pub(crate) const STABILITY_GAIN_EV: f64 = 1.0e-6;
+/// Most escape-and-reconverge rounds in one stability test.
+pub(crate) const STABILITY_ROUNDS: usize = 3;
+/// Lowest orbital-Hessian eigenvalue, in eV/rad^2, below which a UHF solution
+/// is treated as a saddle. Well clear of the finite-difference noise in the
+/// Hessian-vector products (about 1e-6 at the SCF tolerances in use).
+pub(crate) const INSTABILITY_EIGENVALUE: f64 = -1.0e-3;
+const LANCZOS_STEPS: usize = 50;
+const HV_STEP: f64 = 1.0e-4;
+
+/// `(P_alpha, P_beta) -> (F_alpha, F_beta, E_electronic)` for one engine.
+pub(crate) type SpinFockEnergy<'a> = dyn Fn(&Matrix, &Matrix) -> Result<(Matrix, Matrix, f64)> + 'a;
+
+/// Real UHF -> UHF internal stability test for an orthonormal-AO model.
+///
+/// `fock_energy(Pa, Pb)` returns the two spin Fock matrices and the electronic
+/// energy for a pair of spin densities. The orbital Hessian of the energy with
+/// respect to occupied-virtual rotations is probed by Lanczos with
+/// Hessian-vector products from central differences of the orbital gradient
+/// `2 F_ai` in the rotated basis, which equals the true Hessian at a stationary
+/// point. If its lowest eigenvalue is below [`INSTABILITY_EIGENVALUE`], the
+/// energy of the unrelaxed determinant rotated along that eigenvector is scanned
+/// in both directions and the lowest point, if it lies below the starting
+/// energy, is returned as a new pair of spin densities. Otherwise `None`.
+pub(crate) fn uhf_instability_escape(
+    pa: &Matrix,
+    pb: &Matrix,
+    n_alpha: usize,
+    n_beta: usize,
+    fock_energy: &SpinFockEnergy,
+) -> Result<Option<(Matrix, Matrix)>> {
+    let n = pa.rows;
+    let (fa, fb, e0) = fock_energy(pa, pb)?;
+    let (_, ca) = crate::linalg::symmetric_eigen(&fa)?;
+    let (_, cb) = crate::linalg::symmetric_eigen(&fb)?;
+    let dim_a = n_alpha * (n - n_alpha);
+    let dim_b = n_beta * (n - n_beta);
+    let dim = dim_a + dim_b;
+    if dim == 0 {
+        return Ok(None);
+    }
+    let rotate = |x: &[f64]| -> (Matrix, Matrix) {
+        let ra = ca.matmul(&antisymmetric_exp(n, n_alpha, &x[..dim_a]));
+        let rb = cb.matmul(&antisymmetric_exp(n, n_beta, &x[dim_a..]));
+        (
+            ra.leading_columns_gram(n_alpha, 1.0),
+            rb.leading_columns_gram(n_beta, 1.0),
+        )
+    };
+    let gradient = |x: &[f64]| -> Result<Vec<f64>> {
+        let ra = ca.matmul(&antisymmetric_exp(n, n_alpha, &x[..dim_a]));
+        let rb = cb.matmul(&antisymmetric_exp(n, n_beta, &x[dim_a..]));
+        let qa = ra.leading_columns_gram(n_alpha, 1.0);
+        let qb = rb.leading_columns_gram(n_beta, 1.0);
+        let (ga, gb, _) = fock_energy(&qa, &qb)?;
+        let ma = ra.transpose().matmul(&ga).matmul(&ra);
+        let mb = rb.transpose().matmul(&gb).matmul(&rb);
+        let mut g = Vec::with_capacity(dim);
+        for i in 0..n_alpha {
+            for a in n_alpha..n {
+                g.push(2.0 * ma[(a, i)]);
+            }
+        }
+        for i in 0..n_beta {
+            for a in n_beta..n {
+                g.push(2.0 * mb[(a, i)]);
+            }
+        }
+        Ok(g)
+    };
+    let Some(y) = lowest_orbital_hessian_mode(dim, &gradient)? else {
+        return Ok(None);
+    };
+    let energy_of = |x: &[f64]| -> Result<f64> {
+        let (qa, qb) = rotate(x);
+        Ok(fock_energy(&qa, &qb)?.2)
+    };
+    let Some(mut x) = scan_rotation(&y, e0, |x| Ok((energy_of(x)?, x.to_vec())))? else {
+        return Ok(None);
+    };
+    // Carry on downhill from the best point on that line before handing the
+    // density back. A DIIS-type SCF started just past a saddle can return to
+    // the saddle it left -- a TiH2 triplet did, 72 meV above the minimum, after
+    // every restart -- so the start is taken well into the lower basin with a
+    // few steepest-descent steps in orbital-rotation space, each with a
+    // backtracking line search. It stops when a step no longer lowers the
+    // energy.
+    let mut e = energy_of(&x)?;
+    for _ in 0..DESCENT_STEPS {
+        let g = gradient(&x)?;
+        let norm = dot(&g, &g).sqrt();
+        if norm < 1.0e-6 {
+            break;
+        }
+        let mut step = 0.2 / norm;
+        let mut moved = false;
+        for _ in 0..8 {
+            let trial: Vec<f64> = x.iter().zip(&g).map(|(xi, gi)| xi - step * gi).collect();
+            let et = energy_of(&trial)?;
+            if et < e - 1.0e-9 {
+                moved = e - et > 1.0e-7;
+                x = trial;
+                e = et;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Ok(Some(rotate(&x)))
+}
+
+/// Steepest-descent steps taken after an instability escape's line scan.
+const DESCENT_STEPS: usize = 300;
+
+/// `P -> (F, E_electronic)` of a closed-shell model with `P` the total density.
+pub(crate) type ClosedFockEnergy<'a> = dyn Fn(&Matrix) -> Result<(Matrix, f64)> + 'a;
+
+/// Real RHF -> RHF (singlet) internal stability test for an orthonormal-AO
+/// model, the closed-shell counterpart of [`uhf_instability_escape`]: the
+/// same rotation is applied to both spins, so the escape stays a closed shell.
+/// Returns the total density of a lower closed-shell determinant, or `None`.
+pub(crate) fn rhf_instability_escape(
+    p: &Matrix,
+    n_occ: usize,
+    fock_energy: &ClosedFockEnergy,
+) -> Result<Option<Matrix>> {
+    let n = p.rows;
+    let (f, e0) = fock_energy(p)?;
+    let (_, c) = crate::linalg::symmetric_eigen(&f)?;
+    let dim = n_occ * (n - n_occ);
+    if dim == 0 {
+        return Ok(None);
+    }
+    let gradient = |x: &[f64]| -> Result<Vec<f64>> {
+        let r = c.matmul(&antisymmetric_exp(n, n_occ, x));
+        let q = r.leading_columns_gram(n_occ, 2.0);
+        let (g, _) = fock_energy(&q)?;
+        let m = r.transpose().matmul(&g).matmul(&r);
+        let mut out = Vec::with_capacity(dim);
+        for i in 0..n_occ {
+            for a in n_occ..n {
+                out.push(4.0 * m[(a, i)]);
+            }
+        }
+        Ok(out)
+    };
+    let Some(y) = lowest_orbital_hessian_mode(dim, &gradient)? else {
+        return Ok(None);
+    };
+    scan_rotation(&y, e0, |x| {
+        let q = c
+            .matmul(&antisymmetric_exp(n, n_occ, x))
+            .leading_columns_gram(n_occ, 2.0);
+        let (_, e) = fock_energy(&q)?;
+        Ok((e, q))
+    })
+}
+
+/// Lowest eigenvector of the orbital Hessian, by Lanczos with full
+/// reorthogonalisation from a fixed start vector, Hessian-vector products from
+/// central differences of `gradient`. `Some(unit vector)` only when its
+/// eigenvalue is below [`INSTABILITY_EIGENVALUE`].
+fn lowest_orbital_hessian_mode(
+    dim: usize,
+    gradient: &dyn Fn(&[f64]) -> Result<Vec<f64>>,
+) -> Result<Option<Vec<f64>>> {
+    let hv = |v: &[f64]| -> Result<Vec<f64>> {
+        let plus: Vec<f64> = v.iter().map(|t| HV_STEP * t).collect();
+        let minus: Vec<f64> = v.iter().map(|t| -HV_STEP * t).collect();
+        let gp = gradient(&plus)?;
+        let gm = gradient(&minus)?;
+        Ok(gp
+            .iter()
+            .zip(&gm)
+            .map(|(p, m)| (p - m) / (2.0 * HV_STEP))
+            .collect())
+    };
+    let steps = LANCZOS_STEPS.min(dim);
+    let mut q: Vec<Vec<f64>> = Vec::with_capacity(steps);
+    let mut alpha = Vec::with_capacity(steps);
+    let mut beta: Vec<f64> = Vec::with_capacity(steps);
+    let mut v = deterministic_unit_vector(dim);
+    for k in 0..steps {
+        let mut w = hv(&v)?;
+        let a = dot(&w, &v);
+        alpha.push(a);
+        q.push(v.clone());
+        for qj in &q {
+            let c = dot(&w, qj);
+            for (wi, qi) in w.iter_mut().zip(qj) {
+                *wi -= c * qi;
+            }
+        }
+        let b = dot(&w, &w).sqrt();
+        if k + 1 == steps || b.is_nan() || b <= 1.0e-10 {
+            break;
+        }
+        beta.push(b);
+        v = w.iter().map(|t| t / b).collect();
+    }
+    let m = alpha.len();
+    let mut t = Matrix::zeros(m, m);
+    for i in 0..m {
+        t[(i, i)] = alpha[i];
+        if i + 1 < m {
+            t[(i, i + 1)] = beta[i];
+            t[(i + 1, i)] = beta[i];
+        }
+    }
+    let (theta, s) = crate::linalg::symmetric_eigen(&t)?;
+    if theta[0].is_nan() || theta[0] >= INSTABILITY_EIGENVALUE {
+        return Ok(None);
+    }
+    let mut y = vec![0.0; dim];
+    for (j, qj) in q.iter().enumerate() {
+        for (yi, qi) in y.iter_mut().zip(qj) {
+            *yi += s[(j, 0)] * qi;
+        }
+    }
+    let norm = dot(&y, &y).sqrt();
+    for t in &mut y {
+        *t /= norm;
+    }
+    Ok(Some(y))
+}
+
+/// Scan the unrelaxed determinant along `+-y` and return the lowest point's
+/// densities if it is below `e0` by more than [`STABILITY_GAIN_EV`].
+fn scan_rotation<T>(
+    y: &[f64],
+    e0: f64,
+    energy_at: impl Fn(&[f64]) -> Result<(f64, T)>,
+) -> Result<Option<T>> {
+    let mut best: Option<(f64, T)> = None;
+    for sign in [1.0, -1.0] {
+        for step in [0.05, 0.1, 0.2, 0.3, 0.45, 0.6] {
+            let x: Vec<f64> = y.iter().map(|t| sign * step * t).collect();
+            let (e, value) = energy_at(&x)?;
+            let lower = match &best {
+                Some((eb, _)) => e < *eb,
+                None => true,
+            };
+            if e.is_finite() && lower {
+                best = Some((e, value));
+            }
+        }
+    }
+    Ok(match best {
+        Some((e, value)) if e < e0 - STABILITY_GAIN_EV => Some(value),
+        _ => None,
+    })
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn deterministic_unit_vector(dim: usize) -> Vec<f64> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut v: Vec<f64> = (0..dim)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        })
+        .collect();
+    let norm = dot(&v, &v).sqrt();
+    for t in &mut v {
+        *t /= norm;
+    }
+    v
+}
+
+/// `exp(K)` for the antisymmetric MO-basis generator with occupied-virtual block
+/// `K[a][i] = x[i * n_virt + (a - n_occ)]`, `K[i][a] = -K[a][i]`, by scaling and
+/// squaring a Taylor series.
+fn antisymmetric_exp(n: usize, n_occ: usize, x: &[f64]) -> Matrix {
+    let n_virt = n - n_occ;
+    let mut k = Matrix::zeros(n, n);
+    for i in 0..n_occ {
+        for a in 0..n_virt {
+            let v = x[i * n_virt + a];
+            k[(n_occ + a, i)] = v;
+            k[(i, n_occ + a)] = -v;
+        }
+    }
+    let norm = k.as_slice().iter().map(|t| t * t).sum::<f64>().sqrt();
+    let mut squarings = 0;
+    let mut scale = 1.0;
+    while norm * scale > 0.25 {
+        scale *= 0.5;
+        squarings += 1;
+    }
+    for t in k.as_mut_slice() {
+        *t *= scale;
+    }
+    let mut result = Matrix::identity(n);
+    let mut term = Matrix::identity(n);
+    for order in 1..=12 {
+        term = term.matmul(&k);
+        for t in term.as_mut_slice() {
+            *t /= order as f64;
+        }
+        for (r, t) in result.as_mut_slice().iter_mut().zip(term.as_slice()) {
+            *r += t;
+        }
+    }
+    for _ in 0..squarings {
+        result = result.matmul(&result);
+    }
+    result
+}
+
+/// The convergence aids an SCF caller can set that change only the path to a
+/// solution, never the solution itself: a virtual-space level shift, density
+/// damping and an annealed penalty on chosen diagonal elements (the metal d
+/// orbitals). Shared by the CNDO/2, INDO, MINDO/3 and ZINDO/S loops, which
+/// work in an orthonormal (ZDO) basis, so the projector form of the shift
+/// applies as written.
+#[derive(Clone, Debug)]
+pub(crate) struct PathControls {
+    pub level_shift_ev: f64,
+    pub damping: f64,
+    pub penalty_aos: Vec<usize>,
+    pub penalty_start_ev: f64,
+    pub penalty_iters: usize,
+}
+
+impl PathControls {
+    /// Check the caller's values and resolve the damping fraction. An explicit
+    /// `damping` applies with or without an accelerator; zero means none,
+    /// except under plain iteration, which oscillates undamped and so takes
+    /// 0.20. `penalty_aos` are the d orbitals the penalty would raise; a
+    /// penalty asked for a molecule with none is refused.
+    pub(crate) fn new(
+        settings: &ScfSettings,
+        accelerator: ScfAccelerator,
+        penalty_aos: Vec<usize>,
+    ) -> Result<Self> {
+        validate_scf_settings(settings)?;
+        if settings.penalty_start_ev > 0.0 && penalty_aos.is_empty() {
+            return Err(XndoError::InvalidInput(
+                "d_penalty_start acts on transition-metal d orbitals, and this molecule has none"
+                    .into(),
+            ));
+        }
+        let damping = if settings.damping == 0.0 && accelerator == ScfAccelerator::None {
+            0.20
+        } else {
+            settings.damping
+        };
+        Ok(Self {
+            level_shift_ev: settings.level_shift_ev,
+            damping,
+            penalty_aos,
+            penalty_start_ev: settings.penalty_start_ev,
+            penalty_iters: settings.penalty_iters,
+        })
+    }
+
+    /// The penalty applied at (zero-based) iteration `iter`, linearly annealed
+    /// from `penalty_start_ev` to zero over `penalty_iters` iterations.
+    fn penalty(&self, iter: usize) -> f64 {
+        if self.penalty_aos.is_empty() || self.penalty_start_ev <= 0.0 {
+            return 0.0;
+        }
+        let frac = 1.0 - (iter as f64) / (self.penalty_iters.max(1) as f64);
+        self.penalty_start_ev * frac.max(0.0)
+    }
+
+    /// Whether iteration `iter` still diagonalises a penalised Fock matrix;
+    /// such an iteration may not be accepted as converged.
+    pub(crate) fn penalty_active(&self, iter: usize) -> bool {
+        self.penalty(iter) > 0.0
+    }
+
+    /// The matrix to diagonalise at iteration `iter`: `F + shift (I - P/n)`,
+    /// with `P` the density of this spin channel and `n` its occupation per
+    /// orbital (2 for RHF, 1 for each UHF channel), plus the penalty on the
+    /// chosen diagonal elements. At self-consistency `P/n` is the projector
+    /// onto the occupied orbitals, so the shift moves only virtual
+    /// eigenvalues and leaves every eigenvector, and so the solution, as it is.
+    pub(crate) fn fock_to_diagonalise(
+        &self,
+        mut f: Matrix,
+        p: &Matrix,
+        occupation: f64,
+        iter: usize,
+    ) -> Matrix {
+        let n = f.rows;
+        if self.level_shift_ev != 0.0 {
+            let shift = self.level_shift_ev;
+            for i in 0..n {
+                for j in 0..n {
+                    let ident = if i == j { 1.0 } else { 0.0 };
+                    f[(i, j)] += shift * (ident - p[(i, j)] / occupation);
+                }
+            }
+        }
+        let pen = self.penalty(iter);
+        if pen > 0.0 {
+            for &k in &self.penalty_aos {
+                f[(k, k)] += pen;
+            }
+        }
+        f
+    }
+
+    /// `(1 - damping) P_new + damping P_old`.
+    pub(crate) fn damp(&self, raw: Matrix, old: &Matrix) -> Matrix {
+        if self.damping <= 0.0 {
+            return raw;
+        }
+        let mut out = raw;
+        for (n, o) in out.as_mut_slice().iter_mut().zip(old.as_slice()) {
+            *n = (1.0 - self.damping) * *n + self.damping * *o;
+        }
+        out
+    }
+}
+
+/// The SCF settings every engine checks before it starts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScfSettings {
+    pub e_tol_ev: f64,
+    pub p_tol: f64,
+    pub max_scf: usize,
+    pub adiis_switch: f64,
+    pub level_shift_ev: f64,
+    pub damping: f64,
+    pub penalty_start_ev: f64,
+    pub penalty_iters: usize,
+}
+
+/// Refuse settings that are not numbers or cannot work, so they fail with
+/// their own name rather than as an SCF that "did not converge": a tolerance
+/// that is not a positive number can never be met; a negative level shift
+/// lowers the virtual orbitals and swaps them with the occupied ones; a
+/// damping fraction of one freezes the density; a d penalty with no start
+/// value would do nothing, and one that lasts the whole iteration budget
+/// forbids convergence.
+pub(crate) fn validate_scf_settings(s: &ScfSettings) -> Result<()> {
+    let invalid = |message: String| Err(XndoError::InvalidInput(message));
+    if s.max_scf == 0 {
+        return invalid("max_scf must be at least 1".into());
+    }
+    if !(s.e_tol_ev.is_finite() && s.e_tol_ev > 0.0) {
+        return invalid(format!(
+            "e_tol must be a positive number, got {}",
+            s.e_tol_ev
+        ));
+    }
+    if !(s.p_tol.is_finite() && s.p_tol > 0.0) {
+        return invalid(format!("p_tol must be a positive number, got {}", s.p_tol));
+    }
+    if !(s.adiis_switch.is_finite() && s.adiis_switch >= 0.0) {
+        return invalid(format!(
+            "adiis_switch must be a non-negative number, got {}",
+            s.adiis_switch
+        ));
+    }
+    if !(s.level_shift_ev.is_finite() && s.level_shift_ev >= 0.0) {
+        return invalid(format!(
+            "level_shift_ev must be a non-negative number of eV, got {}",
+            s.level_shift_ev
+        ));
+    }
+    if !(0.0..1.0).contains(&s.damping) {
+        return invalid(format!("damping must lie in [0, 1), got {}", s.damping));
+    }
+    if !(s.penalty_start_ev.is_finite() && s.penalty_start_ev >= 0.0) {
+        return invalid(format!(
+            "d_penalty_start must be finite and non-negative, got {}",
+            s.penalty_start_ev
+        ));
+    }
+    if s.penalty_iters > 0 && s.penalty_start_ev == 0.0 {
+        return invalid(
+            "d_penalty_iters is set but d_penalty_start is zero, so there is no penalty to anneal"
+                .into(),
+        );
+    }
+    if s.penalty_start_ev > 0.0 && s.penalty_iters >= s.max_scf {
+        return invalid(format!(
+            "d_penalty_iters ({}) must be below max_scf ({}): no iteration with the penalty on may count as converged",
+            s.penalty_iters, s.max_scf
+        ));
+    }
+    Ok(())
 }
 
 /// Split a total density into spin channels, putting the excess spin where
@@ -327,10 +1129,6 @@ impl Accelerator {
         }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        self.mode != ScfAccelerator::None
-    }
-
     /// Effective history depth after the memory budget is applied; reported by
     /// the `XNDO_TIMING` trace.
     pub(crate) fn depth(&self) -> usize {
@@ -368,6 +1166,19 @@ impl Accelerator {
 
     /// Shared tail of `step` / `step_uhf`: push the iterate and extrapolate.
     fn extrapolate(&mut self, fock: Matrix, error: Matrix, density: Matrix) -> Matrix {
+        // An iterate whose density commutes with its own Fock matrix carries
+        // no direction for DIIS, and kept in the history it is a trap: every
+        // later extrapolation puts all its weight on that zero-error entry and
+        // hands back the same Fock matrix, so the density stops changing and
+        // the loop reports convergence on a density that is not
+        // self-consistent. A start proportional to the identity on every
+        // atom's valence shell (the uniform open-shell start for a
+        // hydrocarbon radical or an Fe3 cluster) is exactly such an iterate.
+        // Diagonalise its plain Fock matrix and leave it out of the history.
+        let scale = fock.frobenius_dot(&fock).sqrt().max(1.0);
+        if error.frobenius_dot(&error).sqrt() <= 1.0e-12 * scale {
+            return fock;
+        }
         let error_norm = self
             .history
             .push(fock, error, self.keep_densities.then_some(density))
@@ -435,8 +1246,32 @@ pub(crate) fn slot_bytes(nao: usize, matrices_per_slot: usize) -> usize {
 
 /// Whether the minimum useful history (depth 2) fits the budget.
 pub(crate) fn diis_depth_fits(nao: usize, matrices_per_slot: usize, budget_mb: usize) -> bool {
-    budget_mb == 0 || 2 * slot_bytes(nao, matrices_per_slot) <= budget_mb * 1024 * 1024
+    // Saturating: a huge budget or basis must not wrap around (found by the
+    // Kani proof below; it overflowed for budgets above 2^44 MiB).
+    budget_mb == 0
+        || slot_bytes(nao, matrices_per_slot).saturating_mul(2)
+            <= budget_mb.saturating_mul(1024 * 1024)
 }
+
+/// Whether `P` is self-consistent with its own (unextrapolated) Fock
+/// matrix: `max |[F(P), P]| <= 100 p_tol`.
+///
+/// The ZDO loops test convergence on the change of the density made from the
+/// *extrapolated* Fock matrix. Late in an A-DIIS run that density can stop
+/// moving while the commutator with the plain Fock matrix is still large: a
+/// CuO doublet under ZINDO/S was accepted with `|[F,P]| = 3.5e-5` and an
+/// energy 1.1e-5 eV (a thousand times `e_tol`) above the solution, so its
+/// energy jittered under 1e-8 Angstrom moves. A loop that meets the density
+/// and energy tests carries on until this holds too.
+pub(crate) fn self_consistent(f: &Matrix, p: &Matrix, p_tol: f64) -> bool {
+    commutator(f, p)
+        .as_slice()
+        .iter()
+        .all(|v| v.abs() <= SELF_CONSISTENCY_FACTOR * p_tol)
+}
+
+/// See [`self_consistent`].
+pub(crate) const SELF_CONSISTENCY_FACTOR: f64 = 100.0;
 
 /// DIIS error `[F,P] = FP  PF`.
 ///
@@ -618,23 +1453,46 @@ pub(crate) fn diis_coeffs_from_gram(gram: &[Vec<f64>]) -> Option<Vec<f64>> {
     if n < 2 {
         return None;
     }
-    let dim = n + 1;
-    let mut b = Matrix::zeros(dim, dim);
-    for i in 0..n {
-        for j in 0..n {
-            b[(i, j)] = gram[i][j];
+    // Near convergence the error vectors are tiny (|E|^2 ~ 1e-20) and turn
+    // linearly dependent. The pivot guard below is absolute, so on the raw Gram
+    // matrix it never fires there: elimination pivots on the -1 border instead
+    // and returns huge alternating coefficients that throw the iteration back
+    // out by many orders of magnitude (seen as an SCF that reaches 1e-10 and
+    // then diverges again, over and over, under tight tolerances). The
+    // coefficients are invariant under a uniform scaling of the Gram block, so
+    // scale it to O(1) first, which makes the guard relative; and when the
+    // full history is singular, drop the oldest vectors until it is not, as
+    // Pulay's own prescription does, before giving up on extrapolation.
+    for start in 0..(n - 1) {
+        let m = n - start;
+        let scale = (start..n).map(|i| gram[i][i]).fold(0.0_f64, f64::max);
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
         }
-        b[(i, n)] = -1.0;
-        b[(n, i)] = -1.0;
+        let dim = m + 1;
+        let mut b = Matrix::zeros(dim, dim);
+        for i in 0..m {
+            for j in 0..m {
+                b[(i, j)] = gram[start + i][start + j] / scale;
+            }
+            b[(i, m)] = -1.0;
+            b[(m, i)] = -1.0;
+        }
+        let mut rhs = vec![0.0; dim];
+        rhs[m] = -1.0;
+        // A pivot-guarded Gaussian elimination returns `None` on a singular
+        // system so the caller can fall back -- faer's LU instead returns a
+        // degenerate solution that derails DIIS. The heavy O(n^3)
+        // eigendecomposition still uses faer; only this tiny solve is bespoke.
+        if let Some(c) = solve_bordered_small(&b, &rhs) {
+            let mut out = vec![0.0; n + 1];
+            out[start..].copy_from_slice(&c);
+            // The Lagrange multiplier scales with the Gram block.
+            out[n] *= scale;
+            return Some(out);
+        }
     }
-    let mut rhs = vec![0.0; dim];
-    rhs[n] = -1.0;
-    // The DIIS matrix (a small bordered saddle-point system) becomes singular near
-    // convergence when the error vectors turn linearly dependent. A pivot-guarded
-    // Gaussian elimination returns `None` there so the caller falls back to the plain
-    // Fock  faer's LU instead returns a degenerate solution that derails DIIS. The heavy
-    // O(n^3) eigendecomposition still uses faer; only this tiny solve is bespoke.
-    solve_bordered_small(&b, &rhs)
+    None
 }
 
 /// Gaussian elimination with partial pivoting for the small DIIS system; returns `None`
@@ -754,6 +1612,49 @@ pub(crate) fn simplex_project(v: &[f64]) -> Vec<f64> {
 mod tests {
     use super::*;
 
+    /// R2 (phase 5): the high-spin start must reach the molecule's spin
+    /// with Hund atoms and keep every AO within one electron per spin. It
+    /// used to stop short (CH3 and NH2 at -1 instead of +1) and then scale
+    /// the channels up, putting 1.33 alpha electrons on each hydrogen.
+    #[test]
+    fn high_spin_start_reaches_the_spin_without_overfilling() {
+        type Case<'a> = (&'a [(usize, usize, f64)], usize, usize, usize);
+        let cases: [Case; 4] = [
+            // CH3 doublet, NH2 doublet, O2 triplet, CH2 singlet-UHF.
+            (
+                &[(0, 4, 4.0), (4, 1, 1.0), (5, 1, 1.0), (6, 1, 1.0)],
+                7,
+                4,
+                3,
+            ),
+            (&[(0, 4, 5.0), (4, 1, 1.0), (5, 1, 1.0)], 6, 4, 3),
+            (&[(0, 4, 6.0), (4, 4, 6.0)], 8, 7, 5),
+            (&[(0, 4, 4.0), (4, 1, 1.0), (5, 1, 1.0)], 6, 3, 3),
+        ];
+        for (shells, nao, n_alpha, n_beta) in cases {
+            let sad = sad_density_sp(nao, shells);
+            let (pa, pb) = high_spin_atoms(&sad, shells, n_alpha, n_beta);
+            let trace = |p: &Matrix| (0..nao).map(|i| p[(i, i)]).sum::<f64>();
+            assert!((trace(&pa) - n_alpha as f64).abs() < 1.0e-12, "{shells:?}");
+            assert!((trace(&pb) - n_beta as f64).abs() < 1.0e-12, "{shells:?}");
+            for i in 0..nao {
+                for p in [&pa, &pb] {
+                    assert!(
+                        (-1.0e-12..=1.0 + 1.0e-12).contains(&p[(i, i)]),
+                        "{shells:?} AO {i}"
+                    );
+                }
+            }
+        }
+        // Carbon is a Hund triplet (two unpaired electrons), not a quintet.
+        assert_eq!(
+            choose_spin_signs(&[2, 1, 1, 1], 1),
+            vec![false, true, true, true]
+        );
+        // NH2: N (3 unpaired) up, both H down.
+        assert_eq!(choose_spin_signs(&[3, 1, 1], 1), vec![true, false, false]);
+    }
+
     #[test]
     fn diis_depth_respects_the_memory_budget() {
         // Unlimited budget keeps the full depth.
@@ -813,7 +1714,6 @@ mod tests {
         f[(0, 0)] = 1.0;
         let p = Matrix::zeros(nao, nao);
         let mut accel = Accelerator::new(nao, ScfAccelerator::None, 0.1, 512);
-        assert!(!accel.is_active());
         let out = accel.step(f.clone(), &p);
         assert!(out.rms_difference(&f) < 1.0e-15);
         let mut uhf = Accelerator::new_uhf(nao, ScfAccelerator::None, 0.1, 512);
@@ -937,5 +1837,27 @@ mod tests {
         for i in 0..8 {
             assert!((pa[(i, i)] - 0.5 * total[(i, i)]).abs() < 1.0e-15);
         }
+    }
+}
+
+/// Bounded proof (`cargo kani`): the DIIS memory arithmetic. (A proof of the
+/// atomic spin-sign choice ran out of the verifier's memory even for two
+/// atoms; `tests::high_spin_start_reaches_the_spin_without_overfilling`
+/// covers it.)
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every basis size, slot size and budget the DIIS depth is between
+    /// 2 and the cap, without overflow.
+    #[kani::proof]
+    fn diis_depth_is_bounded() {
+        let nao: usize = kani::any();
+        let per_slot: usize = kani::any();
+        let budget: usize = kani::any();
+        let depth = diis_depth(nao, per_slot, budget);
+        assert!(depth <= MAX_DIIS_DEPTH);
+        assert!(budget == 0 || slot_bytes(nao, per_slot) == 0 || depth >= 2);
+        let _ = diis_depth_fits(nao, per_slot, budget);
     }
 }

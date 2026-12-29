@@ -4,8 +4,8 @@
 //!
 //! Coordinates are accepted in A.  Native energies/gradients are exposed in
 //! atomic units as well as the convenient eV / eV A1 representations used by
-//! ASE. Ground-state analytic gradients, geometry optimization, and Hessians
-//! are available for every native method.
+//! ASE. Ground-state analytic gradients and Hessians are available for every
+//! native method, and geometry optimization for every method but ZINDO/S.
 
 use crate::cndo_indo::{run_cndo_indo, CndoIndoOptions};
 use crate::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, EV_TO_HARTREE};
@@ -22,8 +22,9 @@ use crate::xndo::{run_gradient, run_hessian, run_method};
 use crate::zindo::{
     run_zindo_s, zindo_s_cis_gradients, zindo_s_cis_hessians, zindo_s_cis_spin, zindo_s_ucis,
     zindo_s_ucis_gradients, zindo_s_ucis_hessians, CisSpin, ZindoOptions, ZindoParameters,
-    ZindoSpectrum, ZINDO_AU2EV,
+    ZindoSpectrum,
 };
+use crate::OpenShellSearch;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -77,17 +78,31 @@ fn build_molecule(
     Ok(Molecule {
         atoms,
         charge,
-        multiplicity: mult.max(1),
+        multiplicity: mult,
     })
 }
 
-fn nddo_options(charge: f64, multiplicity: usize, reference: Reference) -> NddoOptions {
+fn nddo_options(
+    charge: f64,
+    multiplicity: usize,
+    reference: Reference,
+    open_shell_search: OpenShellSearch,
+) -> NddoOptions {
     NddoOptions {
         charge,
         multiplicity,
         reference,
+        open_shell_search,
         ..NddoOptions::default()
     }
+}
+
+fn parse_open_shell_search(value: &str) -> PyResult<OpenShellSearch> {
+    OpenShellSearch::parse(value).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "open_shell_search must be 'standard' or 'extended' (got {value:?})"
+        ))
+    })
 }
 
 fn nddo_params(method: Method) -> PyResult<&'static NddoParameters> {
@@ -136,6 +151,21 @@ fn set_orbital_items(d: &Bound<'_, PyDict>, o: &OrbitalEnergies) -> PyResult<()>
     Ok(())
 }
 
+/// Check `state_type` whatever the reference. A UHF reference uses UCIS,
+/// whose states are not singlets or triplets, so asking it for triplets (or
+/// both) is refused rather than answered with UCIS states; the default
+/// "singlet" is accepted there and means "the excited states".
+fn check_state_type(state_type: &str, unrestricted: bool) -> PyResult<()> {
+    let spins = parse_cis_spins(state_type)?;
+    if unrestricted && spins != [CisSpin::Singlet] {
+        return Err(PyValueError::new_err(
+            "state_type selects RHF-CIS singlets or triplets; a UHF reference \
+             (reference='uhf' or multiplicity > 1) uses UCIS, whose states have no such label",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_cis_spins(state_type: &str) -> PyResult<Vec<CisSpin>> {
     match state_type.trim().to_ascii_lowercase().as_str() {
         "singlet" => Ok(vec![CisSpin::Singlet]),
@@ -148,7 +178,8 @@ fn parse_cis_spins(state_type: &str) -> PyResult<Vec<CisSpin>> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn single_point(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -157,7 +188,9 @@ fn single_point(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let d = PyDict::new(py);
@@ -167,6 +200,7 @@ fn single_point(
                 charge,
                 multiplicity,
                 reference: parse_reference(reference)?,
+                open_shell_search: search,
                 ..CndoIndoOptions::default()
             };
             let r = run_cndo_indo(&mol, meth, &opts).map_err(to_py_err)?;
@@ -195,7 +229,7 @@ fn single_point(
             let r = run_nddo_with_parameters(
                 &mol,
                 params,
-                &nddo_options(charge, multiplicity, parse_reference(reference)?),
+                &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
             )
             .map_err(to_py_err)?;
             d.set_item("method", meth.as_str())?;
@@ -224,6 +258,7 @@ fn single_point(
                 charge,
                 multiplicity,
                 reference: parse_reference(reference)?,
+                open_shell_search: search,
                 ..Mindo3Options::default()
             };
             let r = run_mindo3(&mol, &opts).map_err(to_py_err)?;
@@ -250,11 +285,12 @@ fn single_point(
                 charge,
                 multiplicity,
                 reference: parse_reference(reference)?,
+                open_shell_search: search,
                 ..ZindoOptions::default()
             };
             let r = run_zindo_s(&mol, params, &opts).map_err(to_py_err)?;
             d.set_item("method", "ZINDO/S")?;
-            d.set_item("energy_hartree", r.total_ev / ZINDO_AU2EV)?;
+            d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
             d.set_item("energy_ev", r.total_ev)?;
             d.set_item("electronic_ev", r.electronic_ev)?;
             d.set_item("core_ev", r.core_ev)?;
@@ -290,7 +326,8 @@ fn single_point(
 /// `lumo_alpha_ev` if the alpha diagram alone is what you want. A frontier
 /// orbital that does not exist is `None`.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn orbital_energies(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -299,13 +336,15 @@ fn orbital_energies(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let result = run_method(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
     )
     .map_err(to_py_err)?;
     let d = PyDict::new(py);
@@ -330,7 +369,7 @@ fn orbital_energies(
 /// 431 (1970)), and d shells are written in Molden's `[5D]` order.
 #[pyfunction]
 #[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto",
-                    method="mndo", coefficients="lowdin"))]
+                    method="mndo", coefficients="lowdin", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn molden(
     numbers: Vec<u8>,
@@ -340,7 +379,9 @@ fn molden(
     reference: &str,
     method: &str,
     coefficients: &str,
+    open_shell_search: &str,
 ) -> PyResult<String> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let mode = match coefficients.trim().to_ascii_lowercase().as_str() {
@@ -355,7 +396,7 @@ fn molden(
     molden_string(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
         mode,
     )
     .map_err(to_py_err)
@@ -380,7 +421,8 @@ fn third_party_licenses(py: Python<'_>) -> PyResult<PyObject> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn gradient(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -389,7 +431,9 @@ fn gradient(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if !meth.supports_gradient() {
         return Err(PyValueError::new_err(meth.execution_error()));
@@ -398,7 +442,7 @@ fn gradient(
     let g = run_gradient(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
     )
     .map_err(to_py_err)?;
     let grad_au: Vec<[f64; 3]> = g
@@ -438,7 +482,8 @@ fn gradient(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn forces(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -447,7 +492,9 @@ fn forces(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if !meth.supports_gradient() {
         return Err(PyValueError::new_err(meth.execution_error()));
@@ -456,7 +503,7 @@ fn forces(
     let g = run_gradient(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
     )
     .map_err(to_py_err)?;
     let f_au: Vec<[f64; 3]> = g
@@ -496,7 +543,7 @@ fn forces(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", max_iter=200, gtol=1.0e-3, history=8))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", max_iter=200, gtol=1.0e-3, history=8, open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn optimize(
     py: Python<'_>,
@@ -509,7 +556,9 @@ fn optimize(
     max_iter: usize,
     gtol: f64,
     history: usize,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if !meth.supports_gradient() {
         return Err(PyValueError::new_err(meth.execution_error()));
@@ -518,7 +567,7 @@ fn optimize(
     let res = opt_geom(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
         &OptOptions {
             max_iter,
             gtol,
@@ -549,7 +598,8 @@ fn optimize(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn frequencies(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -558,7 +608,9 @@ fn frequencies(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if !meth.supports_hessian() {
         return Err(PyValueError::new_err(meth.execution_error()));
@@ -567,7 +619,7 @@ fn frequencies(
     let h = run_hessian(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
     )
     .map_err(to_py_err)?;
     let vib =
@@ -580,7 +632,8 @@ fn frequencies(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="mndo", open_shell_search="standard"))]
+#[allow(clippy::too_many_arguments)]
 fn hessian(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -589,7 +642,9 @@ fn hessian(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if !meth.supports_hessian() {
         return Err(PyValueError::new_err(meth.execution_error()));
@@ -598,7 +653,7 @@ fn hessian(
     let result = run_hessian(
         &mol,
         meth,
-        &nddo_options(charge, multiplicity, parse_reference(reference)?),
+        &nddo_options(charge, multiplicity, parse_reference(reference)?, search),
     )
     .map_err(to_py_err)?;
     let h = result.hessian;
@@ -618,7 +673,7 @@ fn hessian(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, state_type="singlet", multiplicity=1, reference="auto"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, state_type="singlet", multiplicity=1, reference="auto", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn excited_state_gradients(
     py: Python<'_>,
@@ -631,7 +686,9 @@ fn excited_state_gradients(
     state_type: &str,
     multiplicity: usize,
     reference: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let parsed_reference = parse_reference(reference)?;
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = ZindoParameters::cached().map_err(to_py_err)?;
@@ -642,10 +699,15 @@ fn excited_state_gradients(
         n_states,
         active_occupied,
         active_virtual,
+        open_shell_search: search,
         ..ZindoOptions::default()
     };
     let states = PyList::empty(py);
     let mut ground_energy = None;
+    check_state_type(
+        state_type,
+        parsed_reference == Reference::Uhf || multiplicity != 1,
+    )?;
     let results = if parsed_reference == Reference::Uhf || multiplicity != 1 {
         vec![zindo_s_ucis_gradients(&mol, params, &options).map_err(to_py_err)?]
     } else {
@@ -737,7 +799,7 @@ fn excited_state_gradients(
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, state_type="singlet", multiplicity=1, reference="auto"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, state_type="singlet", multiplicity=1, reference="auto", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn excited_state_hessians(
     py: Python<'_>,
@@ -750,7 +812,9 @@ fn excited_state_hessians(
     state_type: &str,
     multiplicity: usize,
     reference: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let parsed_reference = parse_reference(reference)?;
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = ZindoParameters::cached().map_err(to_py_err)?;
@@ -761,10 +825,15 @@ fn excited_state_hessians(
         n_states,
         active_occupied,
         active_virtual,
+        open_shell_search: search,
         ..ZindoOptions::default()
     };
     let states = PyList::empty(py);
     let scale_ev_ang2 = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
+    check_state_type(
+        state_type,
+        parsed_reference == Reference::Uhf || multiplicity != 1,
+    )?;
     let results = if parsed_reference == Reference::Uhf || multiplicity != 1 {
         vec![zindo_s_ucis_hessians(&mol, params, &options).map_err(to_py_err)?]
     } else {
@@ -847,7 +916,7 @@ fn excited_state_hessians(
 /// `state_type` accepts `singlet`, `triplet`, or `both` for RHF; a UHF
 /// reference selects the unrestricted spin-orbital CIS sector.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", state_type="singlet", multiplicity=1, reference="auto"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", state_type="singlet", multiplicity=1, reference="auto", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn excited_states(
     py: Python<'_>,
@@ -861,11 +930,13 @@ fn excited_states(
     state_type: &str,
     multiplicity: usize,
     reference: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
+    let search = parse_open_shell_search(open_shell_search)?;
     let meth = parse_method(method)?;
     if meth != Method::ZindoS {
         return Err(PyValueError::new_err(format!(
-            "excited_states() in v0.2.4 executes ZINDO/S only; {meth} is not an enabled excited-state engine"
+            "excited_states() executes ZINDO/S only; {meth} is not an enabled excited-state engine"
         )));
     }
     let parsed_reference = parse_reference(reference)?;
@@ -878,9 +949,11 @@ fn excited_states(
         n_states,
         active_occupied,
         active_virtual,
+        open_shell_search: search,
         ..ZindoOptions::default()
     };
     let unrestricted = parsed_reference == Reference::Uhf || multiplicity != 1;
+    check_state_type(state_type, unrestricted)?;
     let requested = if unrestricted {
         "unrestricted".to_string()
     } else {
@@ -901,7 +974,10 @@ fn excited_states(
     d.set_item("method", "ZINDO/S")?;
     d.set_item("reference", if unrestricted { "UHF" } else { "RHF" })?;
     d.set_item("state_type", requested)?;
-    d.set_item("ground_energy_hartree", first.ground.total_ev / ZINDO_AU2EV)?;
+    d.set_item(
+        "ground_energy_hartree",
+        first.ground.total_ev * EV_TO_HARTREE,
+    )?;
     d.set_item("ground_energy_ev", first.ground.total_ev)?;
     d.set_item("ground_charges", first.ground.charges.clone())?;
     d.set_item("ground_dipole_au", first.ground_dipole_au)?;
@@ -959,6 +1035,10 @@ fn excited_states(
                 .map(|c| (c.occupied, c.virtual_orbital, c.coefficient))
                 .collect();
             sd.set_item("dominant_configurations", dom)?;
+            // Spin channel of each dominant UCIS excitation ("alpha" or
+            // "beta"); None entries for spin-adapted RHF-CIS.
+            let channels: Vec<Option<&str>> = st.dominant.iter().map(|c| c.channel).collect();
+            sd.set_item("dominant_channels", channels)?;
             states.append(sd)?;
         }
     }
@@ -969,7 +1049,7 @@ fn excited_states(
 /// Alias emphasizing that excited_states() returns state properties, not only
 /// an excitation-energy list.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", state_type="singlet", multiplicity=1, reference="auto"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", state_type="singlet", multiplicity=1, reference="auto", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn excited_properties(
     py: Python<'_>,
@@ -983,6 +1063,7 @@ fn excited_properties(
     state_type: &str,
     multiplicity: usize,
     reference: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
     excited_states(
         py,
@@ -996,12 +1077,13 @@ fn excited_properties(
         state_type,
         multiplicity,
         reference,
+        open_shell_search,
     )
 }
 
 /// Explicit UV-visible stick-spectrum entry point for RHF-CIS or UHF-UCIS.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", multiplicity=1, reference="auto"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, n_states=10, active_occupied=None, active_virtual=None, method="zindo/s", multiplicity=1, reference="auto", open_shell_search="standard"))]
 #[allow(clippy::too_many_arguments)]
 fn uv_vis_spectrum(
     py: Python<'_>,
@@ -1014,6 +1096,7 @@ fn uv_vis_spectrum(
     method: &str,
     multiplicity: usize,
     reference: &str,
+    open_shell_search: &str,
 ) -> PyResult<PyObject> {
     excited_states(
         py,
@@ -1027,6 +1110,7 @@ fn uv_vis_spectrum(
         "singlet",
         multiplicity,
         reference,
+        open_shell_search,
     )
 }
 
@@ -1038,14 +1122,15 @@ fn parameter_dataset(name: &str) -> PyResult<String> {
         .replace(['-', '/', ' '], "_");
     let text = match key.as_str() {
         "mndo" | "openmopac_mndo" => data_tables::MNDO_PARAM_CSV,
-        "mndo_pair" | "mndo_pairs" => data_tables::MNDO_PAIR_CSV,
+        "mndo_pair" | "mndo_pairs" | "openmopac_mndo_pair" => data_tables::MNDO_PAIR_CSV,
         "mndod" | "mndo_d" | "openmopac_mndod" => data_tables::MNDOD_PARAM_CSV,
-        "mndod_pair" | "mndod_pairs" | "mndo_d_pair" | "mndo_d_pairs" => data_tables::MNDOD_PAIR_CSV,
+        "mndod_pair" | "mndod_pairs" | "mndo_d_pair" | "mndo_d_pairs" | "openmopac_mndod_pair" => data_tables::MNDOD_PAIR_CSV,
         "zindo_s" | "openmopac_zindo_s" => data_tables::ZINDO_S_PARAM_CSV,
         "mindo3" | "mindo_3" | "mopac7_mindo3" => data_tables::MINDO3_PARAM_CSV,
-        "mindo3_pair" | "mindo3_pairs" | "mindo_3_pair" | "mindo_3_pairs" => data_tables::MINDO3_PAIR_PARAM_CSV,
+        "mindo3_pair" | "mindo3_pairs" | "mindo_3_pair" | "mindo_3_pairs" | "mopac7_mindo3_pair" => data_tables::MINDO3_PAIR_PARAM_CSV,
         "molds_cndo2_indo" | "cndo2_indo" => data_tables::MOLDS_CNDO2_INDO_PARAM_CSV,
         "molds_zindo_s" => data_tables::MOLDS_ZINDO_S_PARAM_CSV,
+        "element_data" | "openmopac_element_data" => data_tables::ELEMENT_DATA_CSV,
         "catalog" | "legacy_parameter_catalog" => data_tables::LEGACY_PARAMETER_CATALOG_CSV,
         "manifest" | "legacy_parameter_manifest" => data_tables::LEGACY_PARAMETER_MANIFEST_SHA256,
         other => return Err(PyValueError::new_err(format!(
@@ -1092,11 +1177,13 @@ fn available_methods(py: Python<'_>) -> PyResult<PyObject> {
     Ok(out.into())
 }
 
-/// Return an explicit API -> accepted method-string map for v0.2.4.
+/// Return an explicit API -> accepted method-string map.
 #[pyfunction]
 fn api_methods(py: Python<'_>) -> PyResult<PyObject> {
     let apis = [
         "single_point",
+        "orbital_energies",
+        "molden",
         "gradient",
         "forces",
         "optimize",
@@ -1136,13 +1223,13 @@ fn api_methods(py: Python<'_>) -> PyResult<PyObject> {
                 d.set_item("reference_strings", Vec::<&str>::new())?;
                 d.set_item("fixed_reference", py.None())?;
             }
+            // Only strings the `state_type` argument accepts. The unrestricted
+            // (UCIS) sector is chosen by `reference="uhf"` or an open shell, not
+            // by `state_type`, and `uv_vis_spectrum` takes no `state_type`.
             if api == "uv_vis_spectrum" && method == Method::ZindoS {
-                d.set_item("state_type_strings", vec!["singlet", "unrestricted"])?;
+                d.set_item("state_type_strings", Vec::<&str>::new())?;
             } else if excited_api && method == Method::ZindoS {
-                d.set_item(
-                    "state_type_strings",
-                    vec!["singlet", "triplet", "both", "unrestricted"],
-                )?;
+                d.set_item("state_type_strings", vec!["singlet", "triplet", "both"])?;
             } else {
                 d.set_item("state_type_strings", Vec::<&str>::new())?;
             }

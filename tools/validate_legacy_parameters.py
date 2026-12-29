@@ -26,7 +26,7 @@ EXPECTED_ROWS = {
     "molds_zindo_s_parameters.csv": 5,
     "mindo3_parameters.csv": 10,
     "mindo3_pair_parameters.csv": 40,
-    "legacy_parameter_catalog.csv": 7,
+    "legacy_parameter_catalog.csv": 10,
 }
 
 MANIFEST_FILES = [

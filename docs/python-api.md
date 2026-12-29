@@ -1,7 +1,7 @@
 # Python and ASE API
 
 This document describes every public Python function and ASE calculator in
-xndo-rs 0.3.0. The thin wrappers live in `xndo_rs.native`; the same functions
+xndo-rs 1.0.0. The thin wrappers live in `xndo_rs.native`; the same functions
 are re-exported at package level, so `xndo_rs.gradient(...)` and
 `xndo_rs.native.gradient(...)` are equivalent.
 
@@ -24,9 +24,15 @@ from xndo_rs import native
 ## Common conventions
 
 All `numbers` arguments are one-dimensional atomic-number sequences of length
-`N`. All `positions` arguments have shape `(N, 3)` and are in Angstrom. A
-non-integer `charge` is accepted by the API, although ordinary molecular use
-normally supplies an integer. `multiplicity` is `2S + 1` and must be positive.
+`N`. All `positions` arguments have shape `(N, 3)` and are in Angstrom.  `charge`
+is a float but must give a whole number of electrons; a fractional or
+non-finite charge is rejected. `multiplicity` is `2S + 1` and must be positive.
+
+Every calculating function, and both ASE calculators, take
+`open_shell_search`: `"standard"` (the default) or `"extended"`. It decides
+how widely an open-shell SCF looks for the lowest of several solutions;
+`docs/methods.md` explains when the default can stop on a higher one. Other
+values raise `ValueError`. Closed shells are unaffected.
 
 `reference` accepts:
 
@@ -44,7 +50,7 @@ normalized where applicable. The exact enabled strings are:
 | MNDO | `mndo` | yes | yes | no |
 | MNDO/d | `mndod`, `mndo/d`, `mndo-d` | yes | yes | no |
 | MINDO/3 | `mindo3`, `mindo/3`, `mindo` | yes | yes | no |
-| ZINDO/S | `zindo/s`, `zindos`, `zindo`, `indo/s`, `indos` | yes | yes | yes |
+| ZINDO/S | `zindo/s`, `zindos`, `zindo`, `indo/s`, `indos` | yes | no (refused; see `docs/methods.md`) | yes |
 
 Bare `indo` selects the
 ground-state INDO engine. Use `indo/s` for ZINDO/S. Registered but
@@ -155,8 +161,7 @@ integrate to the electron count and orbitals that are not normalised.
 `coefficients="raw"` writes the untransformed coefficients, for comparison with
 programs that make that identification. Such a file says so in its own title.
 
-ZINDO/S rejects elements that would need its unimplemented d branch, rather
-than writing a file missing their d coefficients.
+ZINDO/S transition metals are written with their contracted d functions.
 
 ```python
 import xndo_rs
@@ -256,8 +261,8 @@ optimize(
 ) -> dict
 ```
 
-Runs the unified L-BFGS optimizer for CNDO/2, INDO, MNDO, MNDO/d, MINDO/3,
-or ZINDO/S. `gtol` is convergence on the largest absolute Cartesian gradient
+Runs the unified L-BFGS optimizer for CNDO/2, INDO, MNDO, MNDO/d or MINDO/3.
+ZINDO/S raises `ValueError`: its energy surface has no physical minimum. `gtol` is convergence on the largest absolute Cartesian gradient
 component in eV/Bohr. `max_iter` limits accepted L-BFGS iterations and
 `history` selects the number of stored correction pairs. All three must be
 positive; `gtol` must also be finite. The result keys are:
@@ -277,16 +282,21 @@ SCF failures still raise `ValueError`.
 
 ## ZINDO/S excited-state functions
 
-The excited-state APIs execute only the ordinary one-/four-AO s/p ZINDO/S
-branch. Transition-metal nine-AO ZINDO/S is rejected until its full
-method-specific Hamiltonian is available. `active_occupied` retains the
-requested number of occupied orbitals nearest the HOMO; `active_virtual`
-retains virtual orbitals nearest the LUMO. `None` means the full corresponding
-space.
+The excited-state APIs accept every ZINDO/S element, transition metals
+included. `active_occupied` retains the requested number of occupied orbitals
+nearest the HOMO; `active_virtual` retains virtual orbitals nearest the LUMO.
+`None` means the full corresponding space; zero is rejected, and so is a
+reference with no single excitation at all (no electrons or no virtual
+orbital), rather than returning an empty list of states. A window whose edge
+would split a set of degenerate orbitals (within 1e-4 eV, such as benzene's
+HOMO pair) is refused with the count that includes the whole set, because
+the states would otherwise depend on the molecule's orientation.
 
 For an RHF reference, `state_type` accepts `"singlet"`, `"triplet"`, or
-`"both"`. For UHF, the API selects spin-orbital UCIS and reports
-`"unrestricted"`, regardless of the supplied RHF `state_type` value.
+`"both"`. A UHF reference (`reference="uhf"` or `multiplicity > 1`) uses
+spin-orbital UCIS and reports `"unrestricted"`; its states are neither
+singlets nor triplets, so `state_type` must be left at `"singlet"` there and
+`"triplet"` or `"both"` raise `ValueError`.
 
 ### `excited_states` and `excited_properties`
 
@@ -319,7 +329,7 @@ Every entry in `states` has:
 |---|---|
 | `state` | One-based root number within the returned spin sector. |
 | `spin` | `singlet`, `triplet`, or `unrestricted`. |
-| `spin_multiplicity`, `s2_expectation` | Spin labels (`1, 0` for singlet; `3, 2` for triplet). |
+| `spin_multiplicity`, `s2_expectation` | Spin labels (`1, 0` for singlet; `3, 2` for triplet). UCIS states of an open-shell reference are not spin eigenfunctions and carry `0` and NaN. |
 | `energy_ev`, `energy_cm1`, `wavelength_nm` | Vertical excitation in three representations. |
 | `state_total_energy_ev`, `state_total_energy_hartree` | Ground energy plus vertical excitation. |
 | `oscillator_strength` | Electric-dipole oscillator strength; spin-free triplets are zero. |
@@ -332,6 +342,7 @@ Every entry in `states` has:
 | `hole_centroid_angstrom`, `electron_centroid_angstrom` | Population centroids. |
 | `charge_transfer_distance_angstrom` | Distance from hole to electron centroid. |
 | `dominant_configurations` | `(occupied, virtual, coefficient)` tuples with one-based MO indices. |
+| `dominant_channels` | The spin channel of each dominant configuration, `"alpha"` or `"beta"` for UCIS and `None` for spin-adapted RHF-CIS. |
 
 These are vertical state properties. No geometry relaxation, line broadening,
 solvent shift, or molar-absorptivity convention is applied.
@@ -562,9 +573,8 @@ state properties. It advertises `energy`, `forces`, `charges`, `dipole`, and
 - `get_excited_state_hessians(atoms=None, n_states=None,
   state_type="singlet")`: excitation and absolute-state Hessians.
 
-The spectrum calculated during an ordinary ASE `calculate()` call is cached in
-`calculator.results["uv_vis_spectrum"]`. `get_uv_vis_spectrum()` reuses it only
-when called for the current `Atoms` object and the configured `n_states`.
+`get_uv_vis_spectrum()` computes the spectrum when it is called; an ordinary
+ASE `calculate()` stores only the energy, charges and dipole.
 
 ## Errors and state-uniqueness boundary
 
@@ -577,7 +587,7 @@ when `xndo_rs.ase` is imported.
 State-specific CIS/UCIS derivatives require each requested root to be isolated
 from every other root by at least 0.0001 eV. Near-degenerate roots retain their
 vertical spectra but state gradients and Hessians raise an explanatory
-`ValueError`. Open-shell diatomic state derivatives are likewise non-unique
-without a specified state-averaged or diabatic model. Their ground gradient
-and vertical UCIS spectrum remain available; the ambiguous state-specific
+`ValueError`. Open-shell diatomic UCIS state derivatives are likewise
+non-unique without a specified state-averaged or diabatic model. Their ground
+gradient and Hessian and vertical UCIS spectrum remain available; the ambiguous state-specific
 derivative is rejected rather than assigned an arbitrary adiabatic basis.
